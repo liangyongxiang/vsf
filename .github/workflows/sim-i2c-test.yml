@@ -20,7 +20,7 @@ jobs:
         run: git submodule update --init -- source/utilities/3rd-party/PLOOC/raw
 
       - name: Configure
-        run: cmake -S test/hal/sim_i2c -B test/hal/sim_i2c/build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S test/hal/sim_i2c -B test/hal/sim_i2c/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=${{ matrix.os == 'windows-latest' && 'clang' || 'gcc' }}
 
       - name: Build
         run: cmake --build test/hal/sim_i2c/build --verbose

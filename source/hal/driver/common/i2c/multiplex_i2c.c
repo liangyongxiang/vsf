@@ -110,9 +110,6 @@ static vsf_err_t __m_i2c_reconfig_and_request(vsf_multiplex_i2c_t *m_i2c_ptr, bo
 
         while (fsm_rt_cpl != vsf_i2c_enable(multiplexer->i2c_ptr));
 
-        // completion/error detection must work even if the current holder
-        // does not enable these irqs itself
-        vsf_i2c_irq_enable(multiplexer->i2c_ptr, VSF_I2C_MULTIPLEX_INTERNAL_IRQ_MASK);
         if (m_i2c_ptr->irq_mask != 0) {
             vsf_i2c_irq_enable(multiplexer->i2c_ptr, m_i2c_ptr->irq_mask);
         }
@@ -130,6 +127,9 @@ static vsf_err_t __m_i2c_reconfig_and_request(vsf_multiplex_i2c_t *m_i2c_ptr, bo
     }
 
     if (is_req) {
+        // completion/error detection must work even if the current holder
+        // does not enable these irqs itself
+        vsf_i2c_irq_enable(multiplexer->i2c_ptr, VSF_I2C_MULTIPLEX_INTERNAL_IRQ_MASK);
         result = vsf_i2c_master_request(multiplexer->i2c_ptr,
                                         m_i2c_ptr->request.address,
                                         m_i2c_ptr->request.cmd,

@@ -39,4 +39,7 @@ add_test(NAME sim_i2c_eeprom COMMAND vsf_sim_i2c_test eeprom)
 add_test(NAME sim_i2c_errors COMMAND vsf_sim_i2c_test errors)
 add_test(NAME sim_i2c_trace COMMAND vsf_sim_i2c_test trace)
 add_test(NAME sim_i2c_irq_thread_hook COMMAND vsf_sim_i2c_test irq_thread_hook)
-add_test(NAME sim_i2c_multiplex_nak_release COMMAND vsf_sim_i2c_test multiplex)
+add_test(NAME sim_i2c_multiplex_reconfigured_holder_nak
+         COMMAND vsf_sim_i2c_test multiplex_reconfigured_holder)
+add_test(NAME sim_i2c_multiplex_first_holder_nak
+         COMMAND vsf_sim_i2c_test multiplex_first_holder)

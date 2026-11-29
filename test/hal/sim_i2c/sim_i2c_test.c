@@ -300,7 +300,7 @@ static int __test_irq_thread_hook(void)
     return 0;
 }
 
-static int __test_multiplex(void)
+static int __test_multiplex(bool is_first_holder)
 {
     vsf_sim_i2c_bus_t bus;
     vsf_sim_i2c_t physical_i2c;
@@ -334,39 +334,52 @@ static int __test_multiplex(void)
                     &vsf_sim_i2c_fault_device_op, &ok_device) == VSF_ERR_NONE);
 
     describe_multiplexer_i2c(multiplexer, (vsf_i2c_t *)&physical_i2c,
-                             first, holder);
+                             first, second);
     TEST_ASSERT(vsf_i2c_init((vsf_i2c_t *)&first, &first_cfg) == VSF_ERR_NONE);
-    TEST_ASSERT(vsf_i2c_init((vsf_i2c_t *)&holder, &second_cfg) == VSF_ERR_NONE);
+    TEST_ASSERT(vsf_i2c_init((vsf_i2c_t *)&second, &second_cfg) == VSF_ERR_NONE);
     TEST_ASSERT(vsf_i2c_enable((vsf_i2c_t *)&first) == fsm_rt_cpl);
-    TEST_ASSERT(vsf_i2c_enable((vsf_i2c_t *)&holder) == fsm_rt_cpl);
-    vsf_i2c_irq_enable((vsf_i2c_t *)&first,
+    TEST_ASSERT(vsf_i2c_enable((vsf_i2c_t *)&second) == fsm_rt_cpl);
+
+    vsf_i2c_t *holder_ptr = is_first_holder ? (vsf_i2c_t *)&first
+                                            : (vsf_i2c_t *)&second;
+    vsf_i2c_t *queued_ptr = is_first_holder ? (vsf_i2c_t *)&second
+                                            : (vsf_i2c_t *)&first;
+    test_irq_log_t *holder_log_ptr = is_first_holder ? &first_log : &second_log;
+    test_irq_log_t *queued_log_ptr = is_first_holder ? &second_log : &first_log;
+
+    vsf_i2c_irq_enable(queued_ptr,
                        VSF_I2C_IRQ_MASK_MASTER_TRANSFER_COMPLETE);
 
-    TEST_ASSERT(vsf_i2c_master_request((vsf_i2c_t *)&holder, 0x40,
+    TEST_ASSERT(vsf_i2c_master_request(holder_ptr, 0x40,
         VSF_I2C_CMD_START | VSF_I2C_CMD_WRITE | VSF_I2C_CMD_STOP,
         1, &first_data) == VSF_ERR_NONE);
-    TEST_ASSERT(vsf_i2c_master_request((vsf_i2c_t *)&first, 0x41,
+    TEST_ASSERT(vsf_i2c_master_request(queued_ptr, 0x41,
         VSF_I2C_CMD_START | VSF_I2C_CMD_WRITE | VSF_I2C_CMD_STOP,
         1, &second_data) == VSF_ERR_NONE);
     vsf_sim_i2c_advance(&bus, 10);
 
-    if (first_log.calls != 1) {
+    if (queued_log_ptr->calls != 1) {
         fprintf(stderr,
-                "FAIL multiplex: queued request completion count=%u "
+                "FAIL multiplex %s: queued request completion count=%u "
                 "(expected 1); holder was not released after NAK\n",
-                first_log.calls);
+                is_first_holder ? "first-holder" : "reconfigured-holder",
+                queued_log_ptr->calls);
         return 1;
     }
-    TEST_ASSERT((first_log.mask & VSF_I2C_IRQ_MASK_MASTER_TRANSFER_COMPLETE) != 0);
-    TEST_ASSERT(second_log.calls == 0);
-    puts("PASS multiplex releases NAK holder and completes queued request");
+    TEST_ASSERT((queued_log_ptr->mask
+               & VSF_I2C_IRQ_MASK_MASTER_TRANSFER_COMPLETE) != 0);
+    TEST_ASSERT(holder_log_ptr->calls == 0);
+    printf("PASS multiplex %s releases NAK holder and completes queued request\n",
+           is_first_holder ? "first-holder" : "reconfigured-holder");
     return 0;
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s <eeprom|errors|trace|irq_thread_hook|multiplex>\n",
+        fprintf(stderr,
+                "usage: %s <eeprom|errors|trace|irq_thread_hook|"
+                "multiplex_reconfigured_holder|multiplex_first_holder>\n",
                 argv[0]);
         return 2;
     }
@@ -382,8 +395,11 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "irq_thread_hook") == 0) {
         return __test_irq_thread_hook();
     }
-    if (strcmp(argv[1], "multiplex") == 0) {
-        return __test_multiplex();
+    if (strcmp(argv[1], "multiplex_reconfigured_holder") == 0) {
+        return __test_multiplex(false);
+    }
+    if (strcmp(argv[1], "multiplex_first_holder") == 0) {
+        return __test_multiplex(true);
     }
     fprintf(stderr, "unknown test: %s\n", argv[1]);
     return 2;

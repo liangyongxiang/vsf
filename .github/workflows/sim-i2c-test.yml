@@ -1,0 +1,29 @@
+name: sim i2c test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  sim-i2c:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize PLOOC
+        run: git submodule update --init -- source/utilities/3rd-party/PLOOC/raw
+
+      - name: Configure
+        run: cmake -S test/hal/sim_i2c -B test/hal/sim_i2c/build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build
+        run: cmake --build test/hal/sim_i2c/build --verbose
+
+      - name: Test
+        run: ctest --test-dir test/hal/sim_i2c/build --output-on-failure

@@ -119,6 +119,7 @@ vsf_err_t vsf_sdio_host_request(vsf_sdio_t *sdio_ptr, vsf_sdio_req_t *req)
     VSF_HAL_ASSERT(sdio_ptr != NULL);
     VSF_HAL_ASSERT(sdio_ptr->op != NULL);
     VSF_HAL_ASSERT(sdio_ptr->op->host_request != NULL);
+    VSF_HAL_ASSERT(req != NULL);
 
     return sdio_ptr->op->host_request(sdio_ptr, req);
 }

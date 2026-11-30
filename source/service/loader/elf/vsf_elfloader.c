@@ -164,6 +164,12 @@ void vsf_elfloader_cleanup(vsf_elfloader_t *elfloader)
 #endif
 
     elfloader->target = NULL;
+    elfloader->initarr = NULL;
+    elfloader->finiarr = NULL;
+    elfloader->initarr_sz = 0;
+    elfloader->finiarr_sz = 0;
+    elfloader->initarr_done = false;
+    elfloader->finiarr_done = false;
     vsf_elfloader_arch_fini_plt(elfloader);
     if (elfloader->ram_base != NULL) {
         vsf_loader_free(elfloader, elfloader->is_xip ? VSF_LOADER_MEM_RW : VSF_LOADER_MEM_RWX, elfloader->ram_base);
@@ -513,6 +519,12 @@ int vsf_elfloader_load(vsf_elfloader_t *elfloader, vsf_loader_target_t *target)
     linfo.has_dynamic = false;
     linfo.has_single_init_fini = false;
     elfloader->target = target;
+    elfloader->initarr = NULL;
+    elfloader->finiarr = NULL;
+    elfloader->initarr_sz = 0;
+    elfloader->finiarr_sz = 0;
+    elfloader->initarr_done = false;
+    elfloader->finiarr_done = false;
 
 second_round_for_ram_base:
     if (vsf_elfloader_foreach_program_header(elfloader, NULL, &linfo, __vsf_elfloader_load_cb) < 0) {

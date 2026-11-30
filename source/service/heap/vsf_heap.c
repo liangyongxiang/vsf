@@ -464,10 +464,22 @@ void * __vsf_heap_malloc_aligned(vsf_heap_t *heap, uint_fast32_t size, uint_fast
         VSF_SERVICE_ASSERT(!(alignment & (alignment - 1)));
     }
 
+    if (size > (UINT_FAST32_MAX - 3)) {
+        vsf_trace_error("fail to allocate %d bytes with %d alignment" VSF_TRACE_CFG_LINEEND, size, alignment);
+        return NULL;
+    }
     size = (size + 3) & ~(uint_fast32_t)3;
+    uint_fast32_t fit_overhead = sizeof(vsf_heap_mcb_t) + (VSF_HEAP_CFG_MCB_ALIGN - 1);
+    uint_fast32_t align_pad = alignment ? (alignment - 1) : 0;
+    if (    (size > (UINT_FAST32_MAX - fit_overhead))
+        ||  (align_pad > (UINT_FAST32_MAX - sizeof(vsf_heap_mcb_t)))
+        ||  (size > (UINT_FAST32_MAX - sizeof(vsf_heap_mcb_t) - align_pad))) {
+        vsf_trace_error("fail to allocate %d bytes with %d alignment" VSF_TRACE_CFG_LINEEND, size, alignment);
+        return NULL;
+    }
     uint_fast32_t fit_size = (sizeof(vsf_heap_mcb_t) + size + VSF_HEAP_CFG_MCB_ALIGN - 1)
                            & ~(uint_fast32_t)(VSF_HEAP_CFG_MCB_ALIGN - 1);
-    vsf_dlist_t *freelist_fast = heap->get_freelist(heap, sizeof(vsf_heap_mcb_t) + alignment - 1 + size, true);
+    vsf_dlist_t *freelist_fast = heap->get_freelist(heap, sizeof(vsf_heap_mcb_t) + align_pad + size, true);
     vsf_dlist_t *freelist_fit = heap->get_freelist(heap, fit_size, false);
     vsf_dlist_t *freelist_last = &heap->freelist[heap->freelist_num - 1];
     vsf_dlist_t *freelist;
@@ -594,15 +606,20 @@ void __vsf_heap_free(vsf_heap_t *heap, void *buffer)
 VSF_CAL_WEAK(vsf_heap_get_freelist)
 vsf_dlist_t * vsf_heap_get_freelist(vsf_heap_t *heap, uint_fast32_t size, bool is_alloc)
 {
-    if (is_alloc) {
-        int_fast8_t msb = vsf_msb32(size);
+#if UINT_FAST32_MAX > UINT32_MAX
+    if (size > UINT32_MAX) {
+        return &heap->freelist[heap->freelist_num - 1];
+    }
+#endif
+
+    int_fast8_t msb = vsf_msb32(size);
+    if (is_alloc && (msb >= 0)) {
         uint_fast32_t freelist_size = (uint_fast32_t)1 << msb;
         if (size > freelist_size) {
-            size = freelist_size << 1;
+            msb++;
         }
     }
 
-    int_fast8_t msb = vsf_msb32(size);
     if (msb < 5) {      // size < 32
         msb = 0;
     } else {
@@ -1104,6 +1121,9 @@ void * vsf_heap_calloc(uint_fast32_t n, uint_fast32_t size)
 #if VSF_HEAP_CFG_TRACE_LEAKAGE == ENABLED
     uintptr_t caller = vsf_arch_get_lr();
 #endif
+    if ((n != 0) && (size > (UINT_FAST32_MAX / n))) {
+        return NULL;
+    }
     size *= n;
     void *buff = vsf_heap_malloc(size);
     if (buff != NULL) {
@@ -1122,16 +1142,19 @@ char * vsf_heap_strdup(const char *str)
     uintptr_t caller = vsf_arch_get_lr();
 #endif
     if (str != NULL) {
-        int str_len = strlen(str);
-        char *new_str = vsf_heap_malloc(str_len + 1);
+        size_t str_len = strlen(str);
+        if (str_len >= UINT_FAST32_MAX) {
+            return NULL;
+        }
+        char *new_str = vsf_heap_malloc((uint_fast32_t)(str_len + 1));
         if (new_str != NULL) {
             memcpy(new_str, str, str_len);
             new_str[str_len] = '\0';
-        }
 #if VSF_HEAP_CFG_TRACE_LEAKAGE == ENABLED
-        vsf_heap_mcb_t *mcb = __vsf_heap_get_mcb((uint8_t *)new_str);
-        mcb->caller = caller;
+            vsf_heap_mcb_t *mcb = __vsf_heap_get_mcb((uint8_t *)new_str);
+            mcb->caller = caller;
 #endif
+        }
         return new_str;
     }
     return NULL;

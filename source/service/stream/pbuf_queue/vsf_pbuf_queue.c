@@ -153,21 +153,28 @@ vsf_err_t vsf_pbuf_queue_enqueue(vsf_stream_fifo_t *obj_ptr, vsf_pbuf_t *pblock)
     #endif
 
         VSF_PBUF_QUEUE_CFG_ATOM_ACCESS(
-            vsf_slist_queue_enqueue(vsf_pbuf_t,
-                                    use_as__vsf_slist_node_t,
-                                    &this.use_as__vsf_slist_queue_t,
-                                    pblock);
-            this.Status.u14Count++;
-            if (this.Status.u14Count > this.Status.u8DataDrainThreshold) {
-                this.Status.IsDataDrain = false;
-            }
-    #if VSF_PBUF_QUEUE_CFG_RAISE_DAVL_EVT_ONCE == ENABLED
-            if (this.Status.u14Count == (this.Status.u8DataReadyThreshold + 1)) {
-    #else
-            if (this.Status.u14Count >= (this.Status.u8DataReadyThreshold + 1)) {
-    #endif
-                this.Status.IsDataReady = true;
-                bFirstDataReady = true;
+            if (this.Status.u14Count >= VSF_STREAM_STATUS_COUNT_MAX) {
+                this.Status.IsDataFull = true;
+                result = VSF_ERR_NOT_ENOUGH_RESOURCES;
+            } else {
+                vsf_slist_queue_enqueue(vsf_pbuf_t,
+                                        use_as__vsf_slist_node_t,
+                                        &this.use_as__vsf_slist_queue_t,
+                                        pblock);
+                this.Status.u14Count++;
+                this.Status.IsDataFull =
+                    (this.Status.u14Count >= VSF_STREAM_STATUS_COUNT_MAX);
+                if (this.Status.u14Count > this.Status.u8DataDrainThreshold) {
+                    this.Status.IsDataDrain = false;
+                }
+        #if VSF_PBUF_QUEUE_CFG_RAISE_DAVL_EVT_ONCE == ENABLED
+                if (this.Status.u14Count == (this.Status.u8DataReadyThreshold + 1)) {
+        #else
+                if (this.Status.u14Count >= (this.Status.u8DataReadyThreshold + 1)) {
+        #endif
+                    this.Status.IsDataReady = true;
+                    bFirstDataReady = true;
+                }
             }
         )
 
@@ -218,6 +225,7 @@ vsf_pbuf_t * vsf_pbuf_queue_dequeue(vsf_stream_fifo_t *obj_ptr)
             }
 
             this.Status.u14Count--;
+            this.Status.IsDataFull = false;
             if (!this.Status.u14Count) {
                 this.Status.IsDataReady = false;
             }

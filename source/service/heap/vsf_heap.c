@@ -453,19 +453,21 @@ void __vsf_heap_add_buffer(vsf_heap_t *heap, uint8_t *buffer, uint_fast32_t size
 
 void * __vsf_heap_malloc_aligned(vsf_heap_t *heap, uint_fast32_t size, uint_fast32_t alignment)
 {
-    uint_fast32_t freelist_size = sizeof(vsf_heap_mcb_t) + alignment - 1 + size;
-    vsf_dlist_t *freelist = heap->get_freelist(heap, freelist_size, true);
-    vsf_dlist_t *freelist_last = &heap->freelist[heap->freelist_num - 1];
-    void *buffer;
-
     if (alignment) {
         VSF_SERVICE_ASSERT(!(alignment & (alignment - 1)));
     }
 
     size = (size + 3) & ~(uint_fast32_t)3;
+    uint_fast32_t fit_size = (sizeof(vsf_heap_mcb_t) + size + VSF_HEAP_CFG_MCB_ALIGN - 1)
+                           & ~(uint_fast32_t)(VSF_HEAP_CFG_MCB_ALIGN - 1);
+    vsf_dlist_t *freelist_fast = heap->get_freelist(heap, sizeof(vsf_heap_mcb_t) + alignment - 1 + size, true);
+    vsf_dlist_t *freelist_fit = heap->get_freelist(heap, fit_size, false);
+    vsf_dlist_t *freelist_last = &heap->freelist[heap->freelist_num - 1];
+    vsf_dlist_t *freelist;
+    void *buffer;
 
     vsf_protect_t state = __vsf_heap_protect();
-    while (freelist <= freelist_last) {
+    for (freelist = freelist_fast; freelist <= freelist_last; freelist++) {
         if (!vsf_dlist_is_empty(freelist)) {
             buffer = __vsf_heap_freelist_malloc(heap, freelist, size, alignment);
             if (buffer != NULL) {
@@ -473,7 +475,15 @@ void * __vsf_heap_malloc_aligned(vsf_heap_t *heap, uint_fast32_t size, uint_fast
                 return buffer;
             }
         }
-        freelist++;
+    }
+    for (freelist = freelist_fit; freelist < freelist_fast; freelist++) {
+        if (!vsf_dlist_is_empty(freelist)) {
+            buffer = __vsf_heap_freelist_malloc(heap, freelist, size, alignment);
+            if (buffer != NULL) {
+                __vsf_heap_unprotect(state);
+                return buffer;
+            }
+        }
     }
     __vsf_heap_unprotect(state);
     vsf_trace_error("fail to allocate %d bytes with %d alignment" VSF_TRACE_CFG_LINEEND, size, alignment);

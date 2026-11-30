@@ -65,11 +65,11 @@ void vsf_fifo_init(vsf_fifo_t *fifo, vsf_fifo_fast_index_t fifo_depth)
     fifo->depth = fifo_depth;
 }
 
-bool vsf_fifo_push_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
+bool vsf_fifo_push(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
 {
     bool ret = false;
 
-    VSF_SERVICE_ASSERT((fifo != NULL) && (nodes != NULL) && (item_size > 0));
+    VSF_SERVICE_ASSERT((fifo != NULL) && (item_size > 0));
     VSF_SERVICE_ASSERT(fifo->depth > 0);
 
     vsf_protect_t orig = __vsf_fifo_protect();
@@ -78,7 +78,7 @@ bool vsf_fifo_push_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fa
 
         ret = true;
         if (item != (uintptr_t)NULL) {
-            uint8_t *buffer = (uint8_t *)nodes + item_size * fifo->head;
+            uint8_t *buffer = (uint8_t *)fifo->nodes + item_size * fifo->head;
             memcpy(buffer, (const void *)item, item_size);
         }
         if (++fifo->head >= fifo->depth) {
@@ -93,17 +93,11 @@ bool vsf_fifo_push_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fa
     return ret;
 }
 
-bool vsf_fifo_push(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
-{
-    VSF_SERVICE_ASSERT(fifo != NULL);
-    return vsf_fifo_push_ex(fifo, fifo->nodes, item, item_size);
-}
-
-bool vsf_fifo_pop_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
+bool vsf_fifo_pop(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
 {
     bool ret = false;
 
-    VSF_SERVICE_ASSERT((fifo != NULL) && (nodes != NULL) && (item_size > 0));
+    VSF_SERVICE_ASSERT((fifo != NULL) && (item_size > 0));
     VSF_SERVICE_ASSERT(fifo->depth > 0);
 
     vsf_protect_t orig = __vsf_fifo_protect();
@@ -112,7 +106,7 @@ bool vsf_fifo_pop_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fas
 
         ret = true;
         if (item != (uintptr_t)NULL) {
-            uint8_t *buffer = (uint8_t *)nodes + item_size * fifo->tail;
+            uint8_t *buffer = (uint8_t *)fifo->nodes + item_size * fifo->tail;
             memcpy((void *)item, buffer, item_size);
         }
         if (++fifo->tail >= fifo->depth) {
@@ -126,44 +120,16 @@ bool vsf_fifo_pop_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fas
     return ret;
 }
 
-bool vsf_fifo_pop(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size)
+VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_head")
+uintptr_t vsf_fifo_get_head(vsf_fifo_t *fifo, vsf_fifo_fast_item_size_t item_size)
 {
-    VSF_SERVICE_ASSERT(fifo != NULL);
-    return vsf_fifo_pop_ex(fifo, fifo->nodes, item, item_size);
-}
-
-VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_head_ex")
-uintptr_t vsf_fifo_get_head_ex(vsf_fifo_t *fifo, void *nodes, vsf_fifo_fast_item_size_t item_size)
-{
-    VSF_SERVICE_ASSERT((fifo != NULL) && (nodes != NULL) && (item_size > 0));
+    VSF_SERVICE_ASSERT((fifo != NULL) && (item_size > 0));
     VSF_SERVICE_ASSERT(fifo->depth > 0);
 
     vsf_protect_t orig = __vsf_fifo_protect();
     if (fifo->number < fifo->depth) {
         __vsf_fifo_unprotect(orig);
-        return (uintptr_t)((uint8_t *)nodes + item_size * fifo->head);
-    }
-    __vsf_fifo_unprotect(orig);
-    return (uintptr_t)NULL;
-}
-
-VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_head")
-uintptr_t vsf_fifo_get_head(vsf_fifo_t *fifo, vsf_fifo_fast_item_size_t item_size)
-{
-    VSF_SERVICE_ASSERT(fifo != NULL);
-    return vsf_fifo_get_head_ex(fifo, fifo->nodes, item_size);
-}
-
-VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_tail_ex")
-uintptr_t vsf_fifo_get_tail_ex(vsf_fifo_t *fifo, void *nodes, vsf_fifo_fast_item_size_t item_size)
-{
-    VSF_SERVICE_ASSERT((fifo != NULL) && (nodes != NULL) && (item_size > 0));
-    VSF_SERVICE_ASSERT(fifo->depth > 0);
-
-    vsf_protect_t orig = __vsf_fifo_protect();
-    if (fifo->number > 0) {
-        __vsf_fifo_unprotect(orig);
-        return (uintptr_t)((uint8_t *)nodes + item_size * fifo->tail);
+        return (uintptr_t)((uint8_t *)fifo->nodes + item_size * fifo->head);
     }
     __vsf_fifo_unprotect(orig);
     return (uintptr_t)NULL;
@@ -172,8 +138,16 @@ uintptr_t vsf_fifo_get_tail_ex(vsf_fifo_t *fifo, void *nodes, vsf_fifo_fast_item
 VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_tail")
 uintptr_t vsf_fifo_get_tail(vsf_fifo_t *fifo, vsf_fifo_fast_item_size_t item_size)
 {
-    VSF_SERVICE_ASSERT(fifo != NULL);
-    return vsf_fifo_get_tail_ex(fifo, fifo->nodes, item_size);
+    VSF_SERVICE_ASSERT((fifo != NULL) && (item_size > 0));
+    VSF_SERVICE_ASSERT(fifo->depth > 0);
+
+    vsf_protect_t orig = __vsf_fifo_protect();
+    if (fifo->number > 0) {
+        __vsf_fifo_unprotect(orig);
+        return (uintptr_t)((uint8_t *)fifo->nodes + item_size * fifo->tail);
+    }
+    __vsf_fifo_unprotect(orig);
+    return (uintptr_t)NULL;
 }
 
 VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_number")

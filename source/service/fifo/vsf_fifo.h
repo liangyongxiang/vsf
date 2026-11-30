@@ -139,18 +139,18 @@ extern "C" {
             vsf_fifo_init((vsf_fifo_t *)(__FIFO), dimof((__FIFO)->__mem));
 
 #define VSF_FIFO_GET_HEAD(__FIFO)       /* the address of the fifo */           \
-            vsf_fifo_get_head_ex((vsf_fifo_t *)(__FIFO), (__FIFO)->__mem, sizeof((__FIFO)->__mem[0]))
+            vsf_fifo_get_head((vsf_fifo_t *)(__FIFO), sizeof((__FIFO)->__mem[0]))
 
 #define VSF_FIFO_GET_TAIL(__FIFO)       /* the address of the fifo */           \
-            vsf_fifo_get_tail_ex((vsf_fifo_t *)(__FIFO), (__FIFO)->__mem, sizeof((__FIFO)->__mem[0]))
+            vsf_fifo_get_tail((vsf_fifo_t *)(__FIFO), sizeof((__FIFO)->__mem[0]))
 
 #define VSF_FIFO_PUSH(  __FIFO,         /* the address of the fifo */           \
                         __ITEM)         /* the address of the item to push */   \
-            vsf_fifo_push_ex((vsf_fifo_t *)(__FIFO), (__FIFO)->__mem, (uintptr_t)(__ITEM), sizeof((__FIFO)->__mem[0]))
+            vsf_fifo_push((vsf_fifo_t *)(__FIFO), (uintptr_t)(__ITEM), sizeof((__FIFO)->__mem[0]))
 
 #define VSF_FIFO_POP(   __FIFO,         /* the address of the fifo */           \
                         __ITEM)         /* the address of the item to pop */    \
-            vsf_fifo_pop_ex((vsf_fifo_t *)(__FIFO), (__FIFO)->__mem, (uintptr_t)(__ITEM), sizeof((__FIFO)->__mem[0]))
+            vsf_fifo_pop((vsf_fifo_t *)(__FIFO), (uintptr_t)(__ITEM), sizeof((__FIFO)->__mem[0]))
 
 #define VSF_FIFO_GET_NUMBER(__FIFO)     /* the address of the fifo */           \
             vsf_fifo_get_number((vsf_fifo_t *)(__FIFO))
@@ -195,19 +195,11 @@ vsf_class(vsf_fifo_t) {
 /*============================ PROTOTYPES ====================================*/
 
 extern void vsf_fifo_init(vsf_fifo_t *fifo, vsf_fifo_fast_index_t fifo_depth);
-extern bool vsf_fifo_push_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fast_item_size_t item_size);
 extern bool vsf_fifo_push(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size);
-extern bool vsf_fifo_pop_ex(vsf_fifo_t *fifo, void *nodes, uintptr_t item, vsf_fifo_fast_item_size_t item_size);
 extern bool vsf_fifo_pop(vsf_fifo_t *fifo, uintptr_t item, vsf_fifo_fast_item_size_t item_size);
-
-VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_head_ex")
-extern uintptr_t vsf_fifo_get_head_ex(vsf_fifo_t *fifo, void *nodes, vsf_fifo_fast_item_size_t item_size);
 
 VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_head")
 extern uintptr_t vsf_fifo_get_head(vsf_fifo_t *fifo, vsf_fifo_fast_item_size_t item_size);
-
-VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_tail_ex")
-extern uintptr_t vsf_fifo_get_tail_ex(vsf_fifo_t *fifo, void *nodes, vsf_fifo_fast_item_size_t item_size);
 
 VSF_CAL_SECTION(".text.vsf.utilities.vsf_fifo_get_tail")
 extern uintptr_t vsf_fifo_get_tail(vsf_fifo_t *fifo, vsf_fifo_fast_item_size_t item_size);

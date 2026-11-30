@@ -253,9 +253,16 @@ static void __vsf_heap_mcb_truncate(vsf_heap_t *heap, vsf_heap_mcb_t *mcb, uintp
         mcb_next->linear.next = mcb->linear.next - margin_size;
         mcb_next->linear.prev = mcb->linear.next = margin_size;
 
-        margin_size = mcb_next->linear.next;
-        mcb = __vsf_heap_mcb_get_next(mcb_next);
-        mcb->linear.prev = margin_size;
+        vsf_heap_mcb_t *mcb_after = __vsf_heap_mcb_get_next(mcb_next);
+        if (!__vsf_heap_mcb_is_allocated(heap, mcb_after)) {
+            __vsf_heap_mcb_remove_from_freelist(heap, mcb_after);
+            mcb_next->linear.next += mcb_after->linear.next;
+#if VSF_HEAP_CFG_MCB_MAGIC_EN == ENABLED
+            mcb_after->magic = 0;
+#endif
+            mcb_after = __vsf_heap_mcb_get_next(mcb_next);
+        }
+        mcb_after->linear.prev = mcb_next->linear.next;
 
         __vsf_heap_mcb_add_to_freelist(heap, mcb_next);
     }
@@ -532,8 +539,8 @@ void * __vsf_heap_realloc_aligned(vsf_heap_t *heap, void *buffer, uint_fast32_t 
             void *new_buffer = __vsf_heap_malloc_aligned(heap, size, alignment);
             if (new_buffer != NULL) {
                 memcpy(new_buffer, buffer, vsf_min(memory_size, size));
+                __vsf_heap_mcb_free(heap, mcb);
             }
-            __vsf_heap_mcb_free(heap, mcb);
             return new_buffer;
         } else {
             __vsf_heap_mcb_remove_from_freelist(heap, mcb_next);

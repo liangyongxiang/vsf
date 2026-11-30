@@ -138,12 +138,10 @@ void vsf_pool_init( vsf_pool_t *obj_ptr,
     VSF_SERVICE_ASSERT(this_ptr != NULL);
 
 #if VSF_POOL_CFG_STATISTIC_MODE == ENABLED
-    if (vsf_slist_remove(class(vsf_pool_t),
-                         statistic.use_as__vsf_slist_node_t,
-                         &(__pool_statistic_chain.pool_list),
-                         this_ptr) != NULL) {
-        __pool_statistic_chain.pool_cnt--;
-    }
+    VSF_SERVICE_ASSERT(!vsf_slist_is_in(class(vsf_pool_t),
+                                        statistic.use_as__vsf_slist_node_t,
+                                        &(__pool_statistic_chain.pool_list),
+                                        this_ptr));
 #endif
 
     memset(obj_ptr, 0, sizeof(vsf_pool_t));

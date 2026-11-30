@@ -1059,7 +1059,11 @@ static void __vsf_kernel_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             } else
 #   endif
             {
-                vsf_eda_post_evt(&teda->use_as__vsf_eda_t, VSF_EVT_TIMER);
+                if (VSF_ERR_NONE != vsf_eda_post_evt(&teda->use_as__vsf_eda_t, VSF_EVT_TIMER)) {
+                    origlevel = vsf_protect_sched();
+                    teda->use_as__vsf_eda_t.flag.state.is_to_set_due = true;
+                    vsf_unprotect_sched(origlevel);
+                }
             }
 
             origlevel = vsf_protect_sched();

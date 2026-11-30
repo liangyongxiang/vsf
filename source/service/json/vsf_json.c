@@ -259,8 +259,11 @@ int vsf_json_get_string(const char *json, char *result, int len)
         return -1;
     }
 
-    do {
+    while (1) {
         ch = *json++;
+        if (ch == '\0') {
+            return -1;
+        }
         if (ch == '\\') {
             ch = *json++;
             if (result && (curlen >= len)) {
@@ -291,8 +294,10 @@ int vsf_json_get_string(const char *json, char *result, int len)
                 result[curlen] = ch;
             }
             curlen++;
+        } else {
+            break;
         }
-    } while (ch != '\"');
+    }
 
     if (result && (curlen >= len)) {
         VSF_SERVICE_ASSERT(false);

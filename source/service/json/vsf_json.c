@@ -455,6 +455,10 @@ int vsf_json_set_integer(vsf_json_constructor_t *c, char *key, int value)
     if (ret < 0) { return ret; }
 
     ret = snprintf(buf, sizeof(buf), "%d", value);
+    if ((ret < 0) || ((size_t)ret >= sizeof(buf))) {
+        c->result = false;
+        return -1;
+    }
     ret = vsf_json_write_str(c, buf, ret);
     return (ret < 0) ? ret : 0;
 }
@@ -468,6 +472,10 @@ int vsf_json_set_double(vsf_json_constructor_t *c, char *key, double value)
     if (ret < 0) { return ret; }
 
     ret = snprintf(buf, sizeof(buf), "%f", value);
+    if ((ret < 0) || ((size_t)ret >= sizeof(buf))) {
+        c->result = false;
+        return -1;
+    }
     ret = vsf_json_write_str(c, buf, ret);
     return (ret < 0) ? ret : 0;
 }

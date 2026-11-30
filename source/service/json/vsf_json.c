@@ -124,6 +124,9 @@ char * vsf_json_enumerate_next(vsf_json_enumerator_t *e)
             case ',':
                 if (!str && !brace_level && !square_level) {
                     cur = vsf_json_skip_space(++cur);
+                    if (!cur) {
+                        return NULL;
+                    }
                     goto exit;
                 }
                 break;
@@ -145,6 +148,9 @@ char * vsf_json_enumerate_next(vsf_json_enumerator_t *e)
                 check:
                     if (!brace_level && !square_level) {
                         cur = vsf_json_skip_space(++cur);
+                        if (!cur) {
+                            return NULL;
+                        }
                         if (*cur == ',') {
                             cur = vsf_json_skip_space(++cur);
                             goto exit;
@@ -157,6 +163,7 @@ char * vsf_json_enumerate_next(vsf_json_enumerator_t *e)
             }
             cur++;
         }
+        return NULL;
 
     exit:
         if ((*cur == '}') || (*cur == ']')) {

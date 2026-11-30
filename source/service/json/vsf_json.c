@@ -110,6 +110,9 @@ char * vsf_json_enumerate_next(vsf_json_enumerator_t *e)
                     return NULL;
                 }
                 cur++;
+                if (*cur == '\0') {
+                    return NULL;
+                }
                 break;
             case '{':
                 if (!str) {
@@ -166,7 +169,7 @@ char * vsf_json_enumerate_next(vsf_json_enumerator_t *e)
         return NULL;
 
     exit:
-        if ((*cur == '}') || (*cur == ']')) {
+        if (!cur || (*cur == '}') || (*cur == ']')) {
             return NULL;
         }
     }

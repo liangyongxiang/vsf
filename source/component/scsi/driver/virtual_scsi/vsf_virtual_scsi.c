@@ -67,21 +67,17 @@ const vk_scsi_drv_t vk_virtual_scsi_drv = {
 static bool __vk_virtual_scsi_buffer(vk_scsi_t *pthis, uint8_t *cbd, vsf_mem_t *mem)
 {
     vk_virtual_scsi_t *virtual_scsi = (vk_virtual_scsi_t *)pthis;
-    scsi_cmd_code_t cmd_code;
-    bool is_read;
+    uint64_t addr;
+    uint32_t size;
     VSF_SCSI_ASSERT((virtual_scsi != NULL) && (mem != NULL) && (virtual_scsi->virtual_scsi_drv != NULL));
 
-    cmd_code = (scsi_cmd_code_t)(cbd[0] & 0x1F);
-    is_read = cmd_code == SCSI_CMDCODE_READ;
-    if ((cmd_code != SCSI_CMDCODE_READ) && (cmd_code != SCSI_CMDCODE_WRITE)) {
+    if (!vk_scsi_get_rw_param(cbd, &addr, &size)) {
         mem->size = sizeof(virtual_scsi->reply);
         mem->buffer = virtual_scsi->reply;
         return true;
     } else if (virtual_scsi->virtual_scsi_drv->buffer != NULL) {
-        uint64_t addr;
-        uint32_t size;
-
-        vk_scsi_get_rw_param(cbd, &addr, &size);
+        scsi_cmd_code_t cmd_code = (scsi_cmd_code_t)(cbd[0] & 0x1F);
+        bool is_read = cmd_code == SCSI_CMDCODE_READ;
         return virtual_scsi->virtual_scsi_drv->buffer(pthis, is_read, addr, size, mem);
     }
     return false;
@@ -139,21 +135,67 @@ __vsf_component_peda_ifs_entry(__vk_virtual_scsi_init, vk_scsi_init)
 __vsf_component_peda_ifs_entry(__vk_virtual_scsi_fini, vk_scsi_fini)
 {
     vsf_peda_begin();
-    vk_scsi_t *pthis = (vk_scsi_t *)&vsf_this;
-    VSF_UNUSED_PARAM(pthis);
+    vk_virtual_scsi_t *pthis = (vk_virtual_scsi_t *)&vsf_this;
+    vsf_err_t err = VSF_ERR_NONE;
     VSF_SCSI_ASSERT(pthis != NULL);
-    vsf_eda_return(VSF_ERR_NONE);
+
+    switch (evt) {
+    case VSF_EVT_INIT: {
+            const vk_virtual_scsi_drv_t *drv = pthis->virtual_scsi_drv;
+            if (NULL == drv) {
+                vsf_eda_return(VSF_ERR_NONE);
+                break;
+            }
+            switch (drv->drv_type) {
+            case VSF_VIRTUAL_SCSI_DRV_NORMAL:
+                vsf_eda_return(drv->normal.fini != NULL ? drv->normal.fini(&pthis->use_as__vk_scsi_t) : VSF_ERR_NONE);
+                break;
+            case VSF_VIRTUAL_SCSI_DRV_PARAM_SUBCALL:
+                if (drv->param_subcall.fini != NULL) {
+                    __vsf_component_call_peda_ifs(vk_virtual_scsi_fini, err, drv->param_subcall.fini, 0, pthis)
+                    if (err != VSF_ERR_NONE) {
+                        goto do_return;
+                    }
+                } else {
+                    vsf_eda_return(VSF_ERR_NONE);
+                }
+                break;
+            default:
+                VSF_SCSI_ASSERT(false);
+                vsf_eda_return(VSF_ERR_NOT_SUPPORT);
+                break;
+            }
+        }
+        return;
+    case VSF_EVT_RETURN:
+        err = (vsf_err_t)vsf_eda_get_return_value();
+    do_return:
+        vsf_eda_return(err);
+        break;
+    }
     vsf_peda_end();
 }
 
 static vsf_err_t __vk_virtual_scsi_rw(vk_virtual_scsi_t *pthis, uint8_t *cbd, void *mem_stream)
 {
     const vk_virtual_scsi_drv_t *drv = pthis->virtual_scsi_drv;
+    vk_virtual_scsi_param_t *param = pthis->param;
     uint64_t addr;
     uint32_t size;
     int_fast32_t result;
 
-    vk_scsi_get_rw_param(cbd, &addr, &size);
+    if (!vk_scsi_get_rw_param(cbd, &addr, &size)) {
+        pthis->sense_key = SCSI_SENSEKEY_ILLEGAL_REQUEST;
+        pthis->asc = SCSI_ASC_INVALID_COMMAND;
+        vsf_eda_return(VSF_ERR_FAIL);
+        return VSF_ERR_FAIL;
+    }
+    if ((addr >= param->block_num) || (size > (param->block_num - addr))) {
+        pthis->sense_key = SCSI_SENSEKEY_ILLEGAL_REQUEST;
+        pthis->asc = SCSI_ASC_ADDRESS_OUT_OF_RANGE;
+        vsf_eda_return(VSF_ERR_FAIL);
+        return VSF_ERR_FAIL;
+    }
 
     scsi_cmd_code_t cmd_code = (scsi_cmd_code_t)(cbd[0] & 0x1F);
     bool is_read = cmd_code == SCSI_CMDCODE_READ;
@@ -163,6 +205,10 @@ static vsf_err_t __vk_virtual_scsi_rw(vk_virtual_scsi_t *pthis, uint8_t *cbd, vo
         result = is_read ?
                 drv->normal.read(&pthis->use_as__vk_scsi_t, addr, size)
             :   drv->normal.write(&pthis->use_as__vk_scsi_t, addr, size);
+        if (result < 0) {
+            pthis->sense_key = SCSI_SENSEKEY_MEDIUM_ERROR;
+            pthis->asc = SCSI_ASC_NONE;
+        }
         vsf_eda_return(result);
         return VSF_ERR_NONE;
     case VSF_VIRTUAL_SCSI_DRV_PARAM_SUBCALL:
@@ -240,13 +286,18 @@ __vsf_component_peda_ifs_entry(__vk_virtual_scsi_execute, vk_scsi_execute)
                     break;
                 case SCSI_CMDCODE_REQUEST_SENSE: {
                         uint_fast8_t len = scsi_cmd[4];
+                        uint8_t sense_buf[18] = {
+                            [0] = 0x70,
+                            [2] = pthis->sense_key,
+                            [7] = 0x0A,
+                            [12] = pthis->asc,
+                        };
 
-                        VSF_SCSI_ASSERT(reply_len >= len);
-                        reply[0] = 0x70;
-                        reply[2] = pthis->sense_key;
-                        reply[7] = 0x0A;
-                        reply[12] = pthis->asc;
-                        reply_len = vsf_min(len, 18);
+                        reply_len = vsf_min((int_fast32_t)len, reply_len);
+                        reply_len = vsf_min(reply_len, (int_fast32_t)sizeof(sense_buf));
+                        if (reply_len > 0) {
+                            memcpy(reply, sense_buf, reply_len);
+                        }
                         break;
                     }
                 case SCSI_CMDCODE_READ:
@@ -409,9 +460,15 @@ __vsf_component_peda_ifs_entry(__vk_virtual_scsi_execute, vk_scsi_execute)
             vsf_eda_return(reply_len);
             break;
         }
-    case VSF_EVT_RETURN:
-        vsf_eda_return(vsf_eda_get_return_value());
-        break;
+    case VSF_EVT_RETURN: {
+            int_fast32_t result = (int_fast32_t)vsf_eda_get_return_value();
+            if (result < 0) {
+                pthis->sense_key = SCSI_SENSEKEY_MEDIUM_ERROR;
+                pthis->asc = SCSI_ASC_NONE;
+            }
+            vsf_eda_return(result);
+            break;
+        }
     }
     return;
 
@@ -449,9 +506,15 @@ __vsf_component_peda_ifs_entry(__vk_virtual_scsi_execute_stream, vk_scsi_execute
             __vk_virtual_scsi_rw(pthis, vsf_local.cbd, vsf_local.stream);
         }
         break;
-    case VSF_EVT_RETURN:
-        vsf_eda_return(vsf_eda_get_return_value());
-        break;
+    case VSF_EVT_RETURN: {
+            int_fast32_t result = (int_fast32_t)vsf_eda_get_return_value();
+            if (result < 0) {
+                pthis->sense_key = SCSI_SENSEKEY_MEDIUM_ERROR;
+                pthis->asc = SCSI_ASC_NONE;
+            }
+            vsf_eda_return(result);
+            break;
+        }
     }
     vsf_peda_end();
 }

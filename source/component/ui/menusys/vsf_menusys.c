@@ -130,7 +130,10 @@ static void __vf_menusys_screen_set_update(vsf_menusys_screen_t *screen)
 
 void vsf_menusys_enter_screen(vsf_menusys_t *menusys, vsf_menusys_screen_t *screen)
 {
-    VSF_UI_ASSERT((menusys != NULL) && (menusys->screen_stack_pos < menusys->screen_stack_size));
+    VSF_UI_ASSERT(menusys != NULL);
+    if (menusys->screen_stack_pos + 1 >= menusys->screen_stack_size) {
+        return;
+    }
 
     if (menusys->screen_stack_pos >= 0) {
         __vf_menusys_screen_clear_update(menusys->screen_stack[menusys->screen_stack_pos]);
@@ -143,6 +146,7 @@ void vsf_menusys_leave_screen(vsf_menusys_t *menusys)
 {
     VSF_UI_ASSERT((menusys != NULL) && (menusys->screen_stack_pos >= 0));
 
+    __vf_menusys_screen_clear_update(menusys->screen_stack[menusys->screen_stack_pos]);
     menusys->screen_stack_pos--;
     if (menusys->screen_stack_pos >= 0) {
         __vf_menusys_screen_set_update(menusys->screen_stack[menusys->screen_stack_pos]);

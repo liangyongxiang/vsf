@@ -2013,6 +2013,7 @@ vsf_err_t vsf_wifi_scan(vsf_wifi_t *wifi,
     }
 
     if (NULL == wifi->drv->softmac.set_channel) {
+        wifi->scanning = false;
         return VSF_ERR_NOT_SUPPORT;
     }
     vsf_err_t err = wifi->drv->softmac.set_channel(wifi, channels[0],

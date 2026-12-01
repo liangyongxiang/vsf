@@ -304,11 +304,16 @@ int_fast32_t vk_memfs_read(vk_memfs_file_t *file, uint8_t *buff, uint_fast32_t s
     VSF_FS_ASSERT(file != NULL);
     VSF_FS_ASSERT(!(file->attr & VSF_FILE_ATTR_DIRECTORY));
 
-    int_fast32_t rsize = file->size - file->pos;
-    rsize = vsf_min(size, rsize);
-    memcpy(buff, &file->f.buff[file->pos], rsize);
-    file->pos += rsize;
-    return rsize;
+    if (file->pos >= file->size) {
+        return 0;
+    }
+    uint_fast64_t rsize = file->size - file->pos;
+    rsize = vsf_min((uint_fast64_t)size, rsize);
+    if (rsize > 0) {
+        memcpy(buff, &file->f.buff[file->pos], rsize);
+        file->pos += rsize;
+    }
+    return (int_fast32_t)rsize;
 }
 
 int_fast32_t vk_memfs_write(vk_memfs_file_t *file, uint8_t *buff, uint_fast32_t size)
@@ -316,11 +321,16 @@ int_fast32_t vk_memfs_write(vk_memfs_file_t *file, uint8_t *buff, uint_fast32_t 
     VSF_FS_ASSERT(file != NULL);
     VSF_FS_ASSERT(!(file->attr & VSF_FILE_ATTR_DIRECTORY));
 
-    int_fast32_t wsize = file->size - file->pos;
-    wsize = vsf_min(size, wsize);
-    memcpy(&file->f.buff[file->pos], buff, wsize);
-    file->pos += wsize;
-    return wsize;
+    if (file->pos >= file->size) {
+        return 0;
+    }
+    uint_fast64_t wsize = file->size - file->pos;
+    wsize = vsf_min((uint_fast64_t)size, wsize);
+    if (wsize > 0) {
+        memcpy(&file->f.buff[file->pos], buff, wsize);
+        file->pos += wsize;
+    }
+    return (int_fast32_t)wsize;
 }
 
 #endif

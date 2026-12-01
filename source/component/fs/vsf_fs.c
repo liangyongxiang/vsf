@@ -384,7 +384,9 @@ __vsf_component_peda_private_entry(__vk_file_open,
                         vsf_local.err = VSF_ERR_INVALID_PARAMETER;
                         goto do_fail;
                     }
-                    vsf_local.name++;
+                    do {
+                        vsf_local.name++;
+                    } while (vk_file_is_div(*vsf_local.name));
                     if ('\0' == *vsf_local.name) {
                         goto do_return;
                     }
@@ -662,6 +664,11 @@ vsf_err_t vk_fs_mount(vk_file_t *dir, const vk_fs_op_t *fsop, void *fsdata)
     ((vk_vfs_file_t *)dir)->subfs.op = fsop;
     ((vk_vfs_file_t *)dir)->subfs.data = fsdata;
     __vsf_component_call_peda_ifs(vk_fs_mount, err, dir->fsop->fn_mount, dir->fsop->mount_local_size, dir);
+    if (VSF_ERR_NONE != err) {
+        ((vk_vfs_file_t *)dir)->subfs.op = NULL;
+        ((vk_vfs_file_t *)dir)->subfs.data = NULL;
+        ((vk_vfs_file_t *)dir)->subfs.root = NULL;
+    }
     return err;
 }
 
@@ -717,6 +724,11 @@ vsf_err_t vk_file_open(vk_file_t *dir, const char *name, vk_file_t **file)
         .dir    = dir,
         .file   = file,
     )
+    if (VSF_ERR_NONE != err) {
+        __vk_file_deref(dir);
+        __vk_file_deref_parent(dir);
+        *file = NULL;
+    }
     return err;
 }
 
@@ -951,6 +963,9 @@ __vsf_component_peda_ifs_entry(__vk_vfs_mount, vk_fs_mount)
             break;
         }
 
+        dir->subfs.op = NULL;
+        dir->subfs.data = NULL;
+        dir->subfs.root = NULL;
         err = VSF_ERR_NOT_ENOUGH_RESOURCES;
         vsf_eda_return(err);
         break;
@@ -964,6 +979,7 @@ __vsf_component_peda_ifs_entry(__vk_vfs_mount, vk_fs_mount)
         } else {
             dir->subfs.op = NULL;
             dir->subfs.data = NULL;
+            dir->subfs.root = NULL;
         }
         vsf_eda_return(err);
         break;
@@ -984,7 +1000,10 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unmount, vk_fs_unmount)
         }
 
         err = VSF_ERR_NOT_ENOUGH_RESOURCES;
+        goto do_return;
     case VSF_EVT_RETURN:
+        err = (vsf_err_t)vsf_eda_get_return_value();
+    do_return:
         dir->attr &= ~VSF_VFS_FILE_ATTR_MOUNTED;
         // the subfs fields share storage with d.child_list(union): leave
         // them dangling and a later close/unlink of the node reads stale
@@ -1015,6 +1034,7 @@ __vsf_component_peda_ifs_entry(__vk_vfs_lookup, vk_file_lookup)
             }
 
             err = VSF_ERR_NOT_ENOUGH_RESOURCES;
+            goto do_return;
         } else {
             vk_vfs_file_t *result = __vk_vfs_lookup_imp(dir, vsf_local.name);
 
@@ -1028,11 +1048,13 @@ __vsf_component_peda_ifs_entry(__vk_vfs_lookup, vk_file_lookup)
             } else {
                 err = VSF_ERR_NOT_AVAILABLE;
             }
+            goto do_return;
         }
     case VSF_EVT_RETURN:
         if (dir->attr & VSF_VFS_FILE_ATTR_MOUNTED) {
             err = (vsf_err_t)vsf_eda_get_return_value();
         }
+    do_return:
         vsf_eda_return(err);
         break;
     }
@@ -1126,16 +1148,17 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unlink, vk_file_unlink)
             }
 
             err = VSF_ERR_NOT_ENOUGH_RESOURCES;
+            goto do_return;
         } else {
             vk_vfs_file_t *child = __vk_vfs_lookup_imp(dir, vsf_local.name);
             if (child != NULL) {
-                if (child->ref > 1) {
-                    if (!child->is_to_unlink) {
-                        // deref the ref referenced in __vk_vfs_create,
-                        //  so that __vk_vfs_close will be called when close the file
-                        __vk_file_deref(&child->use_as__vk_file_t);
-                        child->is_to_unlink = true;
-                    }
+                if (child->is_to_unlink) {
+                    child = NULL;
+                } else if (child->ref > 1) {
+                    // deref the ref referenced in __vk_vfs_create,
+                    //  so that __vk_vfs_close will be called when close the file
+                    __vk_file_deref(&child->use_as__vk_file_t);
+                    child->is_to_unlink = true;
                 } else {
 #if VSF_FS_REF_TRACE == ENABLED
                     vsf_trace_debug("unlink vfs %s" VSF_TRACE_CFG_LINEEND, child->name);
@@ -1159,11 +1182,13 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unlink, vk_file_unlink)
                 }
             }
             err = (NULL == child) ? VSF_ERR_NOT_AVAILABLE : VSF_ERR_NONE;
+            goto do_return;
         }
     case VSF_EVT_RETURN:
         if (dir->attr & VSF_VFS_FILE_ATTR_MOUNTED) {
             err = (vsf_err_t)vsf_eda_get_return_value();
         }
+    do_return:
         vsf_eda_return(err);
         break;
     }
@@ -1189,6 +1214,7 @@ __vsf_component_peda_ifs_entry(__vk_vfs_rename, vk_file_rename)
             }
 
             err = VSF_ERR_NOT_ENOUGH_RESOURCES;
+            goto do_exit;
         } else {
 #if VSF_USE_HEAP != ENABLED
             VSF_FS_ASSERT(false);
@@ -1245,9 +1271,7 @@ __vsf_component_peda_ifs_entry(__vk_vfs_rename, vk_file_rename)
         } else {
             err = VSF_ERR_FAIL;
         }
-#if VSF_USE_HEAP == ENABLED
     do_exit:
-#endif
         vsf_eda_return(err);
         break;
     }
@@ -1295,12 +1319,12 @@ __vsf_component_peda_ifs_entry(__vk_vfs_setsize, vk_file_setsize)
     VSF_FS_ASSERT((file != NULL) && !(file->attr & VSF_FILE_ATTR_DIRECTORY));
     VSF_FS_ASSERT((NULL == file->f.callback.fn_read) && (NULL == file->f.callback.fn_write));
 
-    file->f.param = vsf_heap_realloc(file->f.param, vsf_local.size);
-    if (NULL == file->f.param) {
-        file->size = 0;
+    void *new_buf = vsf_heap_realloc(file->f.param, vsf_local.size);
+    if ((NULL == new_buf) && (vsf_local.size > 0)) {
         vsf_eda_return(VSF_ERR_NOT_ENOUGH_RESOURCES);
         return;
     }
+    file->f.param = new_buf;
 
     if (vsf_local.size > file->size) {
         memset((uint8_t *)file->f.param + file->size, 0, vsf_local.size - file->size);
@@ -1372,8 +1396,10 @@ __vsf_component_peda_ifs_entry(__vk_vfs_read, vk_file_read)
 
             if (offset < file->size) {
                 rsize = vsf_min(size, file->size - offset);
-                VSF_FS_ASSERT(file->f.param != NULL);
-                memcpy(buff, &((uint8_t *)file->f.param)[offset], rsize);
+                if (rsize > 0) {
+                    VSF_FS_ASSERT((buff != NULL) && (file->f.param != NULL));
+                    memcpy(buff, &((uint8_t *)file->f.param)[offset], rsize);
+                }
             }
             vsf_eda_return(rsize);
         } else {
@@ -1414,18 +1440,24 @@ __vsf_component_peda_ifs_entry(__vk_vfs_write, vk_file_write)
             int_fast32_t wsize = 0;
 
             if ((offset + size) > file->size) {
-                file->size = offset + size;
-                file->f.param = vsf_heap_realloc(file->f.param, file->size);
-                if (NULL == file->f.param) {
-                    file->size = 0;
+                uint_fast64_t new_size = offset + size;
+                void *new_buf = vsf_heap_realloc(file->f.param, new_size);
+                if (NULL == new_buf) {
                     vsf_eda_return(VSF_ERR_NOT_ENOUGH_RESOURCES);
                     return;
                 }
+                if (offset > file->size) {
+                    memset((uint8_t *)new_buf + file->size, 0, offset - file->size);
+                }
+                file->f.param = new_buf;
+                file->size = new_size;
             }
 
             if (offset < file->size) {
                 wsize = vsf_min(size, file->size - offset);
-                memcpy(&((uint8_t *)file->f.param)[offset], buff, wsize);
+                if (wsize > 0) {
+                    memcpy(&((uint8_t *)file->f.param)[offset], buff, wsize);
+                }
             }
             vsf_eda_return(wsize);
 #endif

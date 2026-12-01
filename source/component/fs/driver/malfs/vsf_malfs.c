@@ -25,6 +25,7 @@
 #define __VSF_MAL_CLASS_INHERIT__
 #define __VSF_MALFS_CLASS_IMPLEMENT
 #include "../../vsf_fs.h"
+#include "./vsf_malfs.h"
 
 /*============================ MACROS ========================================*/
 
@@ -626,8 +627,7 @@ __vsf_component_peda_private_entry(__vk_malfs_mount,
                     init_fatfs_info_ex(malfs_fat, mal_block_size, 1, malfs_fat);
 
                     vsf_local.mount_state = VSF_MOUNT_STATE_CREATE_ROOT;
-                    strcpy(malfs_fat->root_name, "root");
-                    itoa(vsf_local.partition_idx, &malfs_fat->root_name[4], 10);
+                    snprintf(malfs_fat->root_name, sizeof(malfs_fat->root_name), "root%u", (unsigned)vsf_local.partition_idx);
                     vsf_local.cur_root_name = malfs_fat->root_name;
                     if (VSF_ERR_NONE != vk_file_create(mounter->dir, vsf_local.cur_root_name, VSF_FILE_ATTR_DIRECTORY)) {
                         goto return_mount_failed;

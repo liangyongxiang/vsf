@@ -56,18 +56,21 @@ vsf_class(vk_virtual_scsi_drv_t) {
             struct {
                 bool (*buffer)(vk_scsi_t *scsi, bool is_read, uint_fast64_t addr, uint_fast32_t size, vsf_mem_t *mem);
                 void (*init)(void);
+                void (*fini)(void);
                 void (*read)(void);
                 void (*write)(void);
             };
             struct {
                 bool (*buffer)(vk_scsi_t *scsi, bool is_read, uint_fast64_t addr, uint_fast32_t size, vsf_mem_t *mem);
                 vsf_err_t (*init)(vk_scsi_t *scsi);
+                vsf_err_t (*fini)(vk_scsi_t *scsi);
                 int_fast32_t (*read)(vk_scsi_t *scsi, uint_fast64_t addr, uint_fast32_t size);
                 int_fast32_t (*write)(vk_scsi_t *scsi, uint_fast64_t addr, uint_fast32_t size);
             } normal;
             struct {
                 bool (*buffer)(vk_scsi_t *scsi, bool is_read, uint_fast64_t addr, uint_fast32_t size, vsf_mem_t *mem);
                 vsf_peda_evthandler_t init;
+                vsf_peda_evthandler_t fini;
                 vsf_peda_evthandler_t read;
                 vsf_peda_evthandler_t write;
             } param_subcall;
@@ -112,6 +115,7 @@ vsf_class(vk_virtual_scsi_t) {
 
 #if defined(__VSF_VIRTUAL_SCSI_CLASS_IMPLEMENT) || defined(__VSF_VIRTUAL_SCSI_CLASS_INHERIT__)
 __vsf_component_peda_ifs(vk_virtual_scsi_init)
+__vsf_component_peda_ifs(vk_virtual_scsi_fini)
 __vsf_component_peda_ifs(vk_virtual_scsi_read,
     uint64_t addr;
     uint32_t size;

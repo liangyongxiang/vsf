@@ -132,7 +132,7 @@ static void __vsf_fbcon_render_cell(vsf_fbcon_t *fbcon, void *buf, int row, int 
         for (int x = 0; x < VSF_FBCON_CFG_FONT_WIDTH; x++) {
             __vsf_fbcon_write_pixel(buf, poff + x,
                 (bits & 0x80) ? fg : bg, bytesize);
-            bits <<= 1;
+            bits = (uint8_t)(bits << 1);
         }
     }
 }
@@ -203,15 +203,20 @@ static void __vsf_fbcon_advance_cursor(vsf_fbcon_t *fbcon)
 static void __vsf_fbcon_put_char(vsf_fbcon_t *fbcon, uint8_t ch)
 {
     vsf_fbcon_cell_t *cells = (vsf_fbcon_cell_t *)fbcon->char_grid;
+    if ((NULL == cells) || (0 == fbcon->cols) || (0 == fbcon->rows)) {
+        return;
+    }
 
     if (ch >= 0x20 && ch < 0x80) {
-        int idx = fbcon->cursor_y * fbcon->cols + fbcon->cursor_x;
-        cells[idx].ch = ch;
-        cells[idx].fg = fbcon->cur_reverse ? fbcon->cur_bg : fbcon->cur_fg;
-        cells[idx].bg = fbcon->cur_reverse ? fbcon->cur_fg : fbcon->cur_bg;
+        if ((fbcon->cursor_y < fbcon->rows) && (fbcon->cursor_x < fbcon->cols)) {
+            int idx = fbcon->cursor_y * fbcon->cols + fbcon->cursor_x;
+            cells[idx].ch = ch;
+            cells[idx].fg = fbcon->cur_reverse ? fbcon->cur_bg : fbcon->cur_fg;
+            cells[idx].bg = fbcon->cur_reverse ? fbcon->cur_fg : fbcon->cur_bg;
 
-        __vsf_fbcon_mark_dirty(fbcon, fbcon->cursor_y);
-        __vsf_fbcon_advance_cursor(fbcon);
+            __vsf_fbcon_mark_dirty(fbcon, fbcon->cursor_y);
+            __vsf_fbcon_advance_cursor(fbcon);
+        }
     }
 }
 
@@ -870,6 +875,9 @@ vsf_err_t vsf_fbcon_init(vsf_fbcon_t *fbcon)
 
     fbcon->cols = disp->param.width / VSF_FBCON_CFG_FONT_WIDTH;
     fbcon->rows = disp->param.height / VSF_FBCON_CFG_FONT_HEIGHT;
+    if ((0 == fbcon->cols) || (0 == fbcon->rows)) {
+        return VSF_ERR_INVALID_PARAMETER;
+    }
     if (fbcon->rows > VSF_FBCON_MAX_ROWS) {
         fbcon->rows = VSF_FBCON_MAX_ROWS;
     }

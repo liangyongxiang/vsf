@@ -301,16 +301,18 @@ static vsf_err_t __vk_netdrv_wifi_netlink_output(vk_netdrv_t *netdrv, void *slot
         eth_len += (uint16_t)mem.size;
     } while (netbuf_cur != NULL);
 
-    bool use_qos = wifi_netdrv->wifi->bss_wmm && ((eth[0] & 0x01) == 0);
-    /* Broadcast/multicast data is sent as plain Data (non-QoS) even on WMM
-     * BSSes.  This avoids the Ack-Policy/EOSP/A-MSDU bits in QoS Control that
-     * several firmware implementations mishandle, and it produces a simpler
-     * CCMP AAD that is less error-prone for software-encrypted group traffic. */
-    uint16_t dot11_len = __wifi_eth_to_dot11(wifi_netdrv->wifi, wifi_netdrv->bssid,
-            eth, eth_len, wifi_netdrv->tx_frame, sizeof(wifi_netdrv->tx_frame),
-            use_qos);
-    if (dot11_len > 0) {
-        vsf_wifi_tx(wifi_netdrv->wifi, wifi_netdrv->tx_frame, dot11_len);
+    if (eth_len >= __WIFI_NETDRV_ETH_HDR_SIZE) {
+        bool use_qos = wifi_netdrv->wifi->bss_wmm && ((eth[0] & 0x01) == 0);
+        /* Broadcast/multicast data is sent as plain Data (non-QoS) even on WMM
+         * BSSes.  This avoids the Ack-Policy/EOSP/A-MSDU bits in QoS Control that
+         * several firmware implementations mishandle, and it produces a simpler
+         * CCMP AAD that is less error-prone for software-encrypted group traffic. */
+        uint16_t dot11_len = __wifi_eth_to_dot11(wifi_netdrv->wifi, wifi_netdrv->bssid,
+                eth, eth_len, wifi_netdrv->tx_frame, sizeof(wifi_netdrv->tx_frame),
+                use_qos);
+        if (dot11_len > 0) {
+            vsf_wifi_tx(wifi_netdrv->wifi, wifi_netdrv->tx_frame, dot11_len);
+        }
     }
 
     vk_netdrv_on_outputted(netdrv, netbuf, VSF_ERR_NONE);
@@ -359,6 +361,7 @@ static void __vk_netdrv_wifi_on_link_up(void *param, vsf_wifi_t *wifi,
     memcpy(wifi_netdrv->bssid, info->bssid, 6);
 
     vsf_protect_t orig = vsf_protect_sched();
+    wifi_netdrv->pending &= (uint8_t)~__WIFI_NETDRV_PEND_LINK_DOWN;
     wifi_netdrv->pending |= __WIFI_NETDRV_PEND_LINK_UP;
     vsf_unprotect_sched(orig);
 
@@ -370,6 +373,7 @@ static void __vk_netdrv_wifi_on_link_down(void *param, vsf_wifi_t *wifi, uint8_t
     vk_netdrv_wifi_t *wifi_netdrv = param;
 
     vsf_protect_t orig = vsf_protect_sched();
+    wifi_netdrv->pending &= (uint8_t)~__WIFI_NETDRV_PEND_LINK_UP;
     wifi_netdrv->pending |= __WIFI_NETDRV_PEND_LINK_DOWN;
     vsf_unprotect_sched(orig);
 

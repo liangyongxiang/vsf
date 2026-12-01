@@ -332,6 +332,10 @@ static void __wpa_handle_m3(vsf_wifi_t *wifi, const uint8_t *ek,
 
     /* Recover the GTK from the key data (AES key-unwrapped with KEK). */
     uint16_t kdl = __wpa_rd16be(&ek[EK_KEYDATALEN_OFF]);
+    if (((uint32_t)EK_KEYDATA_OFF + kdl) > eapol_len) {
+        vsf_wifi_mlme_handshake_fail(wifi, WIFI_REASON_UNSPECIFIED);
+        return;
+    }
     if (kdl > 0) {
         uint8_t  kd[__WPA_BUF_MAX];
         uint16_t out_len;
@@ -418,6 +422,9 @@ static void __wpa_handle_group_m1(vsf_wifi_t *wifi, const uint8_t *ek,
 
     /* Recover the new GTK from the key data (AES key-unwrapped with KEK). */
     uint16_t kdl = __wpa_rd16be(&ek[EK_KEYDATALEN_OFF]);
+    if (((uint32_t)EK_KEYDATA_OFF + kdl) > eapol_len) {
+        return;
+    }
     if (kdl > 0) {
         uint8_t  kd[__WPA_BUF_MAX];
         uint16_t out_len;
@@ -476,19 +483,19 @@ static void __wpa_handle_group_m1(vsf_wifi_t *wifi, const uint8_t *ek,
 
 void vsf_wifi_eapol_rx(vsf_wifi_t *wifi, const uint8_t *eapol, uint16_t len)
 {
+    if ((wifi == NULL) || (eapol == NULL)) return;
+    if (len < EK_HDR_LEN) return;
     vsf_wifi_trace_debug(
         "wifi: eapol_rx len=%u state=%u type=%u desc=%u key_info=0x%04X"
         VSF_TRACE_CFG_LINEEND,
         (unsigned)len, (unsigned)wifi->mlme_state,
         (unsigned)eapol[EAPOL_TYPE_OFF], (unsigned)eapol[EK_DESCTYPE_OFF],
         (unsigned)__wpa_rd16be(&eapol[EK_KEYINFO_OFF]));
-    if ((wifi == NULL) || (eapol == NULL)) return;
     /* Accept EAPOL both during the 4-way handshake and when already connected.
      * In RUN state this handles AP M3 retries (AP didn't receive our M4):
      * we simply resend M4 without disrupting the existing link. */
     if ((wifi->mlme_state != WIFI_MLME_4WAY)
             && (wifi->mlme_state != WIFI_MLME_RUN)) return;
-    if (len < EK_HDR_LEN) return;
 
     /* Must be an EAPOL-Key frame with an RSN key descriptor. */
     if (eapol[EAPOL_TYPE_OFF] != EAPOL_TYPE_KEY) return;

@@ -105,6 +105,22 @@ static bool __vk_usbip_usbd_is_short(vk_usbip_dcd_ep_t *dcd_ep, uint_fast32_t tr
     return !transfer_size || ((short_size > 0) && (short_size < dcd_ep->size));
 }
 
+static bool __vk_usbip_server_finish_urb(vk_usbip_dcd_ep_t *dcd_ep, vk_usbip_urb_t *urb)
+{
+    bool should_post = false;
+    vsf_protect_t orig = vsf_protect_int();
+    if (!urb->is_unlinked && (urb->state < VSF_USBIP_URB_DONE)) {
+        urb->state = VSF_USBIP_URB_DONE;
+        vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
+        should_post = true;
+    }
+    vsf_unprotect_int(orig);
+    if (should_post) {
+        vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+    }
+    return should_post;
+}
+
 static void __vk_usbip_usbd_transfer_send(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_t *dcd_ep)
 {
     vk_usbip_urb_t *urb = __vk_usbip_usbd_peek_urb(dcd_ep);
@@ -121,8 +137,7 @@ static void __vk_usbip_usbd_transfer_send(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_
         }
 
         if ((!urb->mem.size || __vk_usbip_usbd_is_short(dcd_ep, real_size)) && (urb->req.ep != 0)) {
-            vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
-            vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+            __vk_usbip_server_finish_urb(dcd_ep, urb);
         }
 
         if (!dcd_ep->transfer.mem.size) {
@@ -147,8 +162,7 @@ static void __vk_usbip_usbd_transfer_recv(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_
         }
 
         if ((!urb->mem.size) && (urb->req.ep != 0)) {
-            vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
-            vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+            __vk_usbip_server_finish_urb(dcd_ep, urb);
         }
 
         // TODO: check urb->req.transfer_flags for URB_ZERO_PACKET
@@ -163,13 +177,14 @@ static vsf_err_t __vk_usbip_server_commit_urb(vk_usbip_server_t *server, vk_usbi
     vk_usbip_dcd_t *usbd = server->usbd;
     vk_usbip_urb_t *urb = NULL;
 next:
+    vsf_protect_t orig = vsf_protect_int();
     vsf_dlist_peek_head(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
     if (urb != NULL) {
-        vsf_protect_t orig = vsf_protect_int();
         if (!urb->is_unlinked) {
             urb->state = VSF_USBIP_URB_COMITTED;
             vsf_unprotect_int(orig);
         } else {
+            vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
             vsf_unprotect_int(orig);
 
             __vk_usbip_server_backend_send_urb(urb);
@@ -190,6 +205,7 @@ next:
         }
         return VSF_ERR_NONE;
     }
+    vsf_unprotect_int(orig);
     return VSF_ERR_FAIL;
 }
 
@@ -235,10 +251,12 @@ static vsf_err_t __vk_usbip_server_submit_urb(vk_usbip_server_t *server, vk_usbi
     } else {
         dcd_ep = &server->usbd->ep_out[ep];
     }
+    vsf_protect_t orig = vsf_protect_int();
     is_to_commit = vsf_dlist_is_empty(&dcd_ep->urb_list);
     vsf_dlist_add_to_tail(vk_usbip_urb_t, urb_node, &server->urb_list, urb);
     vsf_dlist_add_to_tail(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
     urb->state = VSF_USBIP_URB_QUEUED;
+    vsf_unprotect_int(orig);
 
     __vk_usbip_server_trace_urb_submit(urb);
     if (is_to_commit) {
@@ -352,6 +370,21 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                     urb->req.ep = be32_to_cpu(urb->req.ep);
                     urb->req.transfer_length = be32_to_cpu(urb->req.transfer_length);
                     if (urb->req.ep >= 16) {
+                        if (!urb->req.direction && urb->req.transfer_length) {
+                            urb->dynmem.size = urb->req.transfer_length;
+                            urb->dynmem.buffer = vsf_heap_malloc(urb->dynmem.size);
+                            if (NULL == urb->dynmem.buffer) {
+                                vsf_heap_free(urb);
+                                server->is_connected = false;
+                                __vk_usbip_server_backend_close();
+                                break;
+                            }
+                            urb->mem = urb->dynmem;
+                            server->cur_urb = urb;
+                            server->req_state = VSF_USBIP_SERVER_REQ_DATA;
+                            __vk_usbip_server_backend_recv(urb->mem.buffer, urb->mem.size);
+                            break;
+                        }
                         vsf_heap_free(urb);
                         goto recv_command;
                     }
@@ -394,19 +427,21 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                         goto recv_command;
                     }
 
+                    vk_usbip_dcd_ep_t *dcd_ep = __vk_usbip_usbd_get_ep_by_urb(usbd, urb);
                     bool is_to_commit;
                     bool is_to_dequeue;
                     orig = vsf_protect_int();
-                        urb->is_unlinked = true;
-                        is_to_dequeue = urb->state >= VSF_USBIP_URB_QUEUED && urb->state < VSF_USBIP_URB_DONE;
-                        is_to_commit = urb->state == VSF_USBIP_URB_COMITTED;
+                        is_to_dequeue = !urb->is_unlinked && (urb->state >= VSF_USBIP_URB_QUEUED) && (urb->state < VSF_USBIP_URB_DONE);
+                        is_to_commit = is_to_dequeue && (urb->state == VSF_USBIP_URB_COMITTED);
+                        if (is_to_dequeue) {
+                            urb->is_unlinked = true;
+                            urb->state = VSF_USBIP_URB_DONE;
+                            vsf_dlist_remove(vk_usbip_urb_t, urb_node, &server->urb_list, urb);
+                            vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
+                        }
                     vsf_unprotect_int(orig);
 
                     if (is_to_dequeue) {
-                        vk_usbip_dcd_ep_t *dcd_ep = __vk_usbip_usbd_get_ep_by_urb(usbd, urb);
-                        vsf_dlist_remove(vk_usbip_urb_t, urb_node, &server->urb_list, urb);
-                        vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
-
                         urb->unlink.command = cpu_to_be32(USBIP_RET_UNLINK);
                         urb->unlink.seqnum = server->req.unlink.seqnum;
                         urb->unlink.ep = 0;
@@ -461,7 +496,13 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                 switch (server->command) {
                 case USBIP_CMD_SUBMIT:
                     urb = server->cur_urb;
-                    __vk_usbip_server_submit_urb(server, urb);
+                    server->cur_urb = NULL;
+                    if (VSF_ERR_NONE != __vk_usbip_server_submit_urb(server, urb)) {
+                        if (urb->dynmem.buffer != NULL) {
+                            vsf_heap_free(urb->dynmem.buffer);
+                        }
+                        vsf_heap_free(urb);
+                    }
                     goto recv_command;
                 }
                 break;
@@ -607,7 +648,9 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                 urb->rep.actual_length = cpu_to_be32(urb->rep.actual_length);
                 urb->rep.error_count = cpu_to_be32(urb->rep.error_count);
                 server->rep_state = VSF_USBIP_SERVER_REP_REPLY;
+                orig = vsf_protect_int();
                 vsf_dlist_remove(vk_usbip_urb_t, urb_node, &server->urb_list, urb);
+                vsf_unprotect_int(orig);
                 __vk_usbip_server_backend_send_urb(urb);
                 break;
             }
@@ -710,11 +753,20 @@ void vk_usbip_usbd_status_stage(vk_usbip_dcd_t *usbd, bool is_in)
     vk_usbip_dcd_ep_t *dcd_ep = &usbd->ep_in[0];
     vk_usbip_urb_t *urb = NULL;
 
-    vsf_dlist_remove_head(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
-    VSF_USB_ASSERT(urb != NULL);
+    vsf_protect_t orig = vsf_protect_int();
+    urb = __vk_usbip_usbd_peek_urb(dcd_ep);
+    if ((urb != NULL) && !urb->is_unlinked && (urb->state < VSF_USBIP_URB_DONE)) {
+        urb->state = VSF_USBIP_URB_DONE;
+        vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
+    } else {
+        urb = NULL;
+    }
+    vsf_unprotect_int(orig);
 
-    __vk_usbip_usbd_notify(usbd, USB_ON_STATUS, 0);
-    vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+    if (urb != NULL) {
+        __vk_usbip_usbd_notify(usbd, USB_ON_STATUS, 0);
+        vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+    }
 }
 
 uint_fast8_t vk_usbip_usbd_ep_get_feature(vk_usbip_dcd_t *usbd, uint_fast8_t ep, uint_fast8_t feature)
@@ -744,8 +796,7 @@ vsf_err_t vk_usbip_usbd_ep_set_stall(vk_usbip_dcd_t *usbd, uint_fast8_t ep)
         vk_usbip_urb_t *urb = __vk_usbip_usbd_peek_urb(dcd_ep);
         if (urb != NULL) {
             urb->rep.status = 1;
-            vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
-            vsf_eda_post_msg(&__vk_usbip_server.teda.use_as__vsf_eda_t, urb);
+            __vk_usbip_server_finish_urb(dcd_ep, urb);
         }
     } else {
         dcd_ep->is_stalled = true;

@@ -277,7 +277,11 @@ static void __vk_usbh_hub_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                     goto scan_check_port_status;
                 }
             } else if (++hub->retry > 3) {
-                // todo: reset failed
+                hub->reset_mask &= ~(1U << (hub->cur_dev_idx - 1));
+                hub->is_child_connecting = false;
+                hub->retry = 0;
+                hub->state = HUB_STAT_SCAN_WAIT_GET_PORT_STATUS;
+                goto scan_next_port;
             } else {
                 // delay 200ms for next retry
                 vsf_teda_set_timer_ms(200);
@@ -315,19 +319,22 @@ static void __vk_usbh_hub_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                 vsf_teda_set_timer_ms(10);
                 hub->state = HUB_STAT_SCAN_DELAY_FOR_RESCAN_CURRENT_PORT;
                 retain_state = true;
-            } else if (hub->cur_dev_idx++ < dev->maxchild) {
-            scan_current_child:
-                hub->state = HUB_STAT_SCAN_START;
-                goto scan_next_child;
             } else {
-                if (hub->is_go_on_next_round) {
-                    hub->is_go_on_next_round = false;
+            scan_next_port:
+                if (hub->cur_dev_idx++ < dev->maxchild) {
+                scan_current_child:
                     hub->state = HUB_STAT_SCAN_START;
-                    goto scan_next_round;
+                    goto scan_next_child;
                 } else {
-                    // sleed 200ms for next scan round
-                    hub->is_waiting_next_round = true;
-                    vsf_teda_set_timer_ms(200);
+                    if (hub->is_go_on_next_round) {
+                        hub->is_go_on_next_round = false;
+                        hub->state = HUB_STAT_SCAN_START;
+                        goto scan_next_round;
+                    } else {
+                        // sleed 200ms for next scan round
+                        hub->is_waiting_next_round = true;
+                        vsf_teda_set_timer_ms(200);
+                    }
                 }
             }
             break;

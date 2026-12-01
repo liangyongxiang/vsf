@@ -98,6 +98,7 @@ typedef struct vk_usbh_uac_t {
 
     struct usb_ctrlrequest_t req;
     void *req_data;
+    int16_t req_status;
     struct {
         void (*on_finish)(void *uac_ptr, void *param);
         void *param;
@@ -363,6 +364,7 @@ static void __vk_usbh_uac_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             if (0 == pipe.endpoint) {
                 if (uac->is_cur_req) {
                     uac->is_req_pending = false;
+                    uac->req_status = status;
                     if (uac->req_callback.on_finish != NULL) {
                         uac->req_callback.on_finish((void *)uac, uac->req_callback.param);
                     }
@@ -501,12 +503,16 @@ static void __vk_usbh_uac_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             if (uac->req_data != NULL) {
                 vk_usbh_urb_set_buffer(&uac->dev->ep0.urb, uac->req_data, uac->req.wLength);
             }
-            if (VSF_ERR_NONE == vk_usbh_control_msg(uac->usbh, uac->dev, &uac->req)) {
+            vsf_err_t err = vk_usbh_control_msg(uac->usbh, uac->dev, &uac->req);
+            if (VSF_ERR_NONE == err) {
                 return;
             } else {
                 uac->is_req_pending = false;
                 uac->is_cur_req = false;
-                // TODO: notify user
+                uac->req_status = (int16_t)err;
+                if (uac->req_callback.on_finish != NULL) {
+                    uac->req_callback.on_finish((void *)uac, uac->req_callback.param);
+                }
             }
         }
 
@@ -553,15 +559,31 @@ static void * __vk_usbh_uac_probe(vk_usbh_t *usbh, vk_usbh_dev_t *dev, vk_usbh_i
     if (USB_AUDIO_SUBCLASS_AUDIOCONTROL == desc_ifs->bInterfaceSubClass) {
         uint8_t *parser_ptr = (uint8_t *)desc_ifs + desc_ifs->bLength;
         usb_uac_ac_interface_header_desc_t *ac_header = (usb_uac_ac_interface_header_desc_t *)parser_ptr;
+        uint_fast32_t max_len = 0;
 
-        if (    (ac_header->bDescriptorType != USB_DT_CS_INTERFACE)
-            ||  (ac_header->bDescriptorSubtype != 0x01)     /* HEADER */
-            ||  (le16_to_cpu(ac_header->bcdADC) != 0x0100)  /* VERSION */
-            ||  (le16_to_cpu(ac_header->wTotalLength) < sizeof(usb_uac_ac_interface_header_desc_t))) {
+        if ((usbh->parser != NULL) && (usbh->parser->desc_config != NULL)) {
+            uint8_t *cfg_start = (uint8_t *)usbh->parser->desc_config;
+            uint8_t *cfg_end = cfg_start + le16_to_cpu(usbh->parser->desc_config->wTotalLength);
+            if ((parser_ptr < cfg_start) || (parser_ptr > cfg_end)) {
+                return NULL;
+            }
+            max_len = (uint_fast32_t)(cfg_end - parser_ptr);
+        } else if (parser_alt->desc_size >= desc_ifs->bLength) {
+            max_len = parser_alt->desc_size - desc_ifs->bLength;
+        }
+        if (max_len < sizeof(usb_uac_ac_interface_header_desc_t)) {
             return NULL;
         }
 
         uint_fast16_t total_len = le16_to_cpu(ac_header->wTotalLength);
+        if (    (ac_header->bDescriptorType != USB_DT_CS_INTERFACE)
+            ||  (ac_header->bDescriptorSubtype != 0x01)     /* HEADER */
+            ||  (le16_to_cpu(ac_header->bcdADC) != 0x0100)  /* VERSION */
+            ||  (total_len < sizeof(usb_uac_ac_interface_header_desc_t))
+            ||  (total_len > max_len)) {
+            return NULL;
+        }
+
         uac = vsf_usbh_malloc(sizeof(vk_usbh_uac_t) + total_len - sizeof(usb_uac_ac_interface_header_desc_t));
         if (NULL == uac) { return NULL; }
         memset(uac, 0, sizeof(*uac));

@@ -457,6 +457,14 @@ static void __vk_usbh_bthci_disconnect(vk_usbh_t *usbh, vk_usbh_dev_t *dev, void
 {
     vk_usbh_bthci_t *bthci = param;
 
+    if (bthci->is_ep0_locked || bthci->cmd_ocb.is_ep0_claimed) {
+        if (vk_usbh_urb_is_alloced(&dev->ep0.urb)) {
+            vk_usbh_unlink_urb(usbh, &dev->ep0.urb);
+            vk_usbh_urb_set_complete(&dev->ep0.urb, NULL, NULL);
+        }
+        bthci->is_initing = false;
+        bthci->cmd_ocb.is_busy = false;
+    }
     if (bthci->is_ep0_locked) {
         bthci->is_ep0_locked = false;
         __vsf_eda_crit_npb_leave(&dev->ep0.crit);

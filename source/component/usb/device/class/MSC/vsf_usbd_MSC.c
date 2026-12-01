@@ -145,10 +145,12 @@ static void __vk_usbd_msc_on_cbw(void *p)
     }
 
     if (!(msc->scsi_inited_mask & (1U << cbw->bCBWLUN))) {
+        msc->cmd_gen = msc->reset_gen;
         vsf_eda_post_evt(&msc->eda, VSF_EVT_INIT_SCSI | cbw->bCBWLUN);
         return;
     }
 
+    msc->cmd_gen = msc->reset_gen;
     scsi_dev = msc->scsi_devs[cbw->bCBWLUN];
     if (    vk_scsi_prepare_buffer(scsi_dev, msc->ctx.cbw.CBWCB, &trans->use_as__vsf_mem_t)
         &&  ((cbw->bmCBWFlags & USB_DIR_MASK) == USB_DIR_OUT)
@@ -195,6 +197,14 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
         break;
     case VSF_EVT_RETURN:
         reply_len = vsf_eda_get_return_value();
+        if (msc->stale_return_cnt > 0) {
+            msc->stale_return_cnt--;
+            break;
+        }
+        msc->is_scsi_busy = 0;
+        if (msc->cmd_gen != msc->reset_gen) {
+            break;
+        }
         if (msc->is_scsi_init) {
             msc->is_scsi_init = false;
             if (reply_len < 0) {
@@ -234,11 +244,15 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
         }
         break;
     case VSF_EVT_EXECUTE:
+        if (msc->cmd_gen != msc->reset_gen) {
+            break;
+        }
         msc->is_scsi_done = 0;
         msc->is_data_done = 0;
         if (cbw->dCBWDataTransferLength > 0) {
             if (trans->buffer != NULL) {
                 msc->is_stream = false;
+                msc->is_scsi_busy = 1;
                 vk_scsi_execute(msc->scsi_devs[cbw->bCBWLUN], cbw->CBWCB, &trans->use_as__vsf_mem_t);
             } else if (msc->stream != NULL) {
                 msc->is_stream = true;
@@ -254,6 +268,7 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                     msc->ep_stream.callback.on_finish = NULL;
                     vk_usbd_ep_recv_stream(&msc->ep_stream, cbw->dCBWDataTransferLength);
                 }
+                msc->is_scsi_busy = 1;
                 vk_scsi_execute_stream(msc->scsi_devs[cbw->bCBWLUN], cbw->CBWCB, msc->stream);
             } else {
                 // how to get the buffer?
@@ -261,6 +276,7 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             }
         } else {
             msc->is_data_done = 1;
+            msc->is_scsi_busy = 1;
             vk_scsi_execute(msc->scsi_devs[cbw->bCBWLUN], cbw->CBWCB, NULL);
         }
         break;
@@ -271,7 +287,11 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             evt &= ~0xFF;
 
             VSF_USB_ASSERT(evt == 0x100);
+            if (msc->cmd_gen != msc->reset_gen) {
+                break;
+            }
             msc->is_scsi_init = true;
+            msc->is_scsi_busy = 1;
             vk_scsi_init(msc->scsi_devs[scsi_idx]);
         }
         break;
@@ -288,6 +308,14 @@ static vsf_err_t __vk_usbd_msc_init(vk_usbd_dev_t *dev, vk_usbd_ifs_t *ifs)
     vk_usbd_msc_t *msc = ifs->class_param;
 
     msc->dev = dev;
+    msc->reset_gen = 0;
+    msc->cmd_gen = 0;
+    msc->stale_return_cnt = 0;
+    msc->is_scsi_busy = 0;
+    msc->is_scsi_init = 0;
+    msc->is_stream = 0;
+    msc->is_scsi_done = 0;
+    msc->is_data_done = 0;
     memset(&msc->ep_stream, 0, sizeof(msc->ep_stream));
     msc->ep_stream.dev = dev;
     msc->ep_stream.zlp = false;
@@ -322,6 +350,22 @@ static vsf_err_t __vk_usbd_msc_request_prepare(vk_usbd_dev_t *dev, vk_usbd_ifs_t
             return VSF_ERR_FAIL;
         }
         if (msc->dev != NULL) {
+            vsf_protect_t orig = vsf_protect_int();
+                msc->reset_gen++;
+                if (msc->is_scsi_busy) {
+                    msc->is_scsi_busy = 0;
+                    msc->stale_return_cnt++;
+                }
+                msc->is_scsi_init = 0;
+                msc->is_stream = 0;
+                msc->is_scsi_done = 0;
+                msc->is_data_done = 0;
+            vsf_unprotect_int(orig);
+            msc->ep_stream.callback.on_finish = NULL;
+            vk_usbd_ep_cancel(msc->dev, &msc->ep_stream.use_as__vk_usbd_trans_t);
+            if (msc->stream != NULL) {
+                vsf_stream_init(msc->stream);
+            }
             __vk_usbd_msc_on_idle(msc);
         }
         break;

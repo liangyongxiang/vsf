@@ -269,7 +269,8 @@ static void __vk_usbh_msc_scsi_execute_do(vk_usbh_msc_t *msc, uint_fast8_t lun, 
                 goto reply_stage;
             case VSF_USBH_MSC_STATE_REPLY:
                 __vsf_eda_crit_npb_leave(&msc->crit);
-                if (    (msc->buffer.csw.dCSWSignature == cpu_to_le32(USB_MSC_CSW_SIGNATURE))
+                if (    (vk_usbh_urb_get_actual_length(&urb) >= sizeof(msc->buffer.csw))
+                    &&  (msc->buffer.csw.dCSWSignature == cpu_to_le32(USB_MSC_CSW_SIGNATURE))
                     &&  (msc->buffer.csw.dCSWTag == cpu_to_le32(0x5A5A5A5A))
                     &&  (0 == msc->buffer.csw.dCSWStatus)) {
                     vsf_eda_return(msc->total_size - msc->remain_size);

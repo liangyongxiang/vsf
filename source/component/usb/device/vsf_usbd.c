@@ -232,6 +232,18 @@ vsf_err_t vk_usbd_ep_stall(vk_usbd_dev_t *dev, uint_fast8_t ep)
     return vk_usbd_drv_ep_set_stall(ep);
 }
 
+void vk_usbd_ep_cancel(vk_usbd_dev_t *dev, vk_usbd_trans_t *trans)
+{
+    VSF_USB_ASSERT((dev != NULL) && (trans != NULL));
+
+    vsf_protect_t orig = __vsf_usbd_protect();
+    vsf_slist_remove(vk_usbd_trans_t, node, &dev->trans_list, trans);
+    __vsf_usbd_unprotect(orig);
+    trans->on_finish = NULL;
+    trans->param = NULL;
+    trans->size = 0;
+}
+
 vsf_err_t vk_usbd_ep_recv(vk_usbd_dev_t *dev, vk_usbd_trans_t *trans)
 {
     VSF_USB_ASSERT((dev != NULL) && (trans != NULL));

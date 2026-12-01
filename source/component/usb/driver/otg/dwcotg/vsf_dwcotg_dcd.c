@@ -266,6 +266,7 @@ vsf_err_t vk_dwcotg_dcd_ep_add(vk_dwcotg_dcd_t *dwcotg_dcd, uint_fast8_t ep, usb
 {
     volatile uint32_t *ep_ctrl = __vk_dwcotg_dcd_get_ep_ctrl(dwcotg_dcd, ep);
     uint_fast8_t is_in = ep & 0x80;
+    uint_fast16_t fifo_word_size = 0;
 
     ep &= 0x0F;
 #if VSF_DWCOTG_DCD_CFG_FAKE_EP == ENABLED
@@ -275,6 +276,15 @@ vsf_err_t vk_dwcotg_dcd_ep_add(vk_dwcotg_dcd_t *dwcotg_dcd, uint_fast8_t ep, usb
 #else
     VSF_USB_ASSERT(ep < dwcotg_dcd->ep_num);
 #endif
+
+    if (is_in) {
+        fifo_word_size = (size + 3) & ~3;
+        fifo_word_size = vsf_dwcotg_dcd_get_fifo_size(ep | 0x80, type, fifo_word_size);
+        fifo_word_size >>= 2;
+        if (dwcotg_dcd->buffer_word_pos < fifo_word_size) {
+            return VSF_ERR_NOT_ENOUGH_RESOURCES;
+        }
+    }
 
     *ep_ctrl &= ~USB_OTG_DIEPCTL_MPSIZ;
     if (0 == ep) {
@@ -318,18 +328,12 @@ vsf_err_t vk_dwcotg_dcd_ep_add(vk_dwcotg_dcd_t *dwcotg_dcd, uint_fast8_t ep, usb
         }
     }
     if (is_in) {
-        size = (size + 3) & ~3;
-        size = vsf_dwcotg_dcd_get_fifo_size(ep | 0x80, type, size);
-        size >>= 2;
-        if (dwcotg_dcd->buffer_word_pos < size) {
-            return VSF_ERR_NOT_ENOUGH_RESOURCES;
-        }
-        dwcotg_dcd->buffer_word_pos -= size;
+        dwcotg_dcd->buffer_word_pos -= fifo_word_size;
 
         if (!ep) {
-            dwcotg_dcd->reg.global_regs->gnptxfsiz = (size << 16) | dwcotg_dcd->buffer_word_pos;
+            dwcotg_dcd->reg.global_regs->gnptxfsiz = (fifo_word_size << 16) | dwcotg_dcd->buffer_word_pos;
         } else {
-            dwcotg_dcd->reg.global_regs->dtxfsiz[ep - 1] = (size << 16) | dwcotg_dcd->buffer_word_pos;
+            dwcotg_dcd->reg.global_regs->dtxfsiz[ep - 1] = (fifo_word_size << 16) | dwcotg_dcd->buffer_word_pos;
         }
         dwcotg_dcd->reg.global_regs->grxfsiz &= ~USB_OTG_GRXFSIZ_RXFD;
         dwcotg_dcd->reg.global_regs->grxfsiz |= dwcotg_dcd->buffer_word_pos;

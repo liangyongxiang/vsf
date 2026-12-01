@@ -140,7 +140,11 @@ vsf_class(vk_usbd_msc_t) {
         vk_usbd_dev_t *dev;
         vk_usbd_ep_stream_t ep_stream;
         uint8_t scsi_inited_mask;
+        uint8_t reset_gen;
+        uint8_t cmd_gen;
+        uint8_t stale_return_cnt;
         uint8_t is_scsi_init    : 1;
+        uint8_t is_scsi_busy    : 1;
         uint8_t is_stream       : 1;
         uint8_t is_scsi_done    : 1;
         uint8_t is_data_done    : 1;

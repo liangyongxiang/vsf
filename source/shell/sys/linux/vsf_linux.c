@@ -2656,8 +2656,8 @@ int pipe2(int pipefd[2], int flags)
             fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
         }
         if (flags & O_NONBLOCK) {
-            fcntl(pipefd[0], F_SETFD, O_NONBLOCK);
-            fcntl(pipefd[1], F_SETFD, O_NONBLOCK);
+            fcntl(pipefd[0], F_SETFL, fcntl(pipefd[0], F_GETFL) | O_NONBLOCK);
+            fcntl(pipefd[1], F_SETFL, fcntl(pipefd[1], F_GETFL) | O_NONBLOCK);
         }
     }
     return res;

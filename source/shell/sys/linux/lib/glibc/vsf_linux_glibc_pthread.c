@@ -246,12 +246,26 @@ int pthread_kill(pthread_t thread, int sig)
     return 0;
 }
 
+static void __vsf_linux_pthread_once_cleanup(void *arg)
+{
+    pthread_once_t *once_control = (pthread_once_t *)arg;
+    pthread_mutex_unlock(&once_control->mutex);
+}
+
 int pthread_once(pthread_once_t *once_control, void (*init_routine)(void))
 {
     pthread_mutex_lock(&once_control->mutex);
     if (!once_control->is_inited) {
+        vsf_linux_thread_t *thread = vsf_linux_get_cur_thread();
+        bool is_pthread = (thread != NULL) && (thread->op == &__vsf_linux_pthread_op);
+        if (is_pthread) {
+            pthread_cleanup_push(__vsf_linux_pthread_once_cleanup, once_control);
+        }
         init_routine();
         once_control->is_inited = true;
+        if (is_pthread) {
+            pthread_cleanup_pop(0);
+        }
     }
     pthread_mutex_unlock(&(once_control->mutex));
     return 0;

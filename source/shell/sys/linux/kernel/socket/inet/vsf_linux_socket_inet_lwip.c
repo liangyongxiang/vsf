@@ -1247,6 +1247,8 @@ static int __vsf_linux_socket_inet_accept(vsf_linux_socket_priv_t *socket_priv, 
         err = netconn_peer(newconn, &naddr, &port);
         if (ERR_OK != err) {
             netconn_delete(newconn);
+            vsf_linux_free_res(sfd->priv);
+            sfd->priv = NULL;
             vsf_linux_fd_delete(newsock);
             return SOCKET_ERROR;
         }

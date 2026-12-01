@@ -42,6 +42,7 @@
 #   include <malloc.h>
 #endif
 #include <limits.h>
+#include <float.h>
 
 // for memset
 #if VSF_LINUX_CFG_RELATIVE_PATH == ENABLED && VSF_LINUX_USE_SIMPLE_STRING == ENABLED
@@ -581,7 +582,6 @@ double strtod(const char *str, char **endptr)
 {
     const char *str_orig = str;
     double number = 0;
-    int exponent;
     bool is_negative;
     bool has_digits = false;
     char *str_tmp;
@@ -621,30 +621,57 @@ double strtod(const char *str, char **endptr)
 
     if (*str == 'e' || *str == 'E') {
         const char *exp_start = str;
-        double ten_n = 10.;
+        bool exp_neg = false;
         switch (*++str) {
         case '-':
-            ten_n = 0.1;
+            exp_neg = true;
         case '+':
             str++;
             break;
         }
 
         int saved_errno = errno;
-        exponent = (int)__strtonum(str, &str_tmp, 10, 308);
+        unsigned long long raw_exp = __strtonum(str, &str_tmp, 10, 1000000ULL);
+        errno = saved_errno;
         if (str_tmp == str) {
-            errno = saved_errno;
             str = exp_start;
         } else {
             str = str_tmp;
-            while (exponent) {
-                if (exponent & 1) {
-                    number *= ten_n;
+            if (number != 0.0) {
+                while (raw_exp > 0) {
+                    int step = (raw_exp > 256) ? 256 : (int)raw_exp;
+                    double scale = 1.0;
+                    double base = 10.0;
+                    int e = step;
+                    while (e) {
+                        if (e & 1) {
+                            scale *= base;
+                        }
+                        e >>= 1;
+                        if (e) {
+                            base *= base;
+                        }
+                    }
+                    if (exp_neg) {
+                        number /= scale;
+                        if (number == 0.0) {
+                            errno = ERANGE;
+                            break;
+                        }
+                    } else {
+                        number *= scale;
+                        if ((number > DBL_MAX) || (number < -DBL_MAX)) {
+                            errno = ERANGE;
+                            break;
+                        }
+                    }
+                    raw_exp -= (unsigned long long)step;
                 }
-                exponent >>= 1;
-                ten_n *= ten_n;
             }
         }
+    }
+    if ((number > DBL_MAX) || (number < -DBL_MAX)) {
+        errno = ERANGE;
     }
 
     // POSIX: on success *endptr points one past the last consumed char;

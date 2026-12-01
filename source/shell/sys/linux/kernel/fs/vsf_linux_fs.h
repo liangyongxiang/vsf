@@ -110,6 +110,7 @@ vsf_class(vsf_linux_fd_priv_t) {
     )
     private_member(
         int ref;
+        const vsf_linux_fd_op_t *op;
     )
 };
 

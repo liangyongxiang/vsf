@@ -73,7 +73,7 @@ static vk_usbip_dcd_ep_t * __vk_usbip_usbd_get_ep(vk_usbip_dcd_t *usbd, uint_fas
 
 static vk_usbip_dcd_ep_t * __vk_usbip_usbd_get_ep_by_urb(vk_usbip_dcd_t *usbd, vk_usbip_urb_t *urb)
 {
-    uint_fast8_t ep = urb->req.ep & (urb->req.direction ? 0 : USB_DIR_MASK);
+    uint_fast8_t ep = (urb->req.ep & 0x0F) | (urb->req.direction ? USB_DIR_IN : USB_DIR_OUT);
     return __vk_usbip_usbd_get_ep(usbd, ep);
 }
 
@@ -98,6 +98,9 @@ static void __vk_usbip_usbd_transfer_done(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_
 
 static bool __vk_usbip_usbd_is_short(vk_usbip_dcd_ep_t *dcd_ep, uint_fast32_t transfer_size)
 {
+    if (0 == dcd_ep->size) {
+        return true;
+    }
     uint_fast32_t short_size = transfer_size % dcd_ep->size;
     return !transfer_size || ((short_size > 0) && (short_size < dcd_ep->size));
 }
@@ -106,7 +109,7 @@ static void __vk_usbip_usbd_transfer_send(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_
 {
     vk_usbip_urb_t *urb = __vk_usbip_usbd_peek_urb(dcd_ep);
     if (urb != NULL) {
-        uint_fast32_t real_size = vsf_min(urb->req.transfer_length, dcd_ep->transfer.mem.size);
+        uint_fast32_t real_size = vsf_min(urb->mem.size, dcd_ep->transfer.mem.size);
 
         if (real_size > 0) {
             memcpy(urb->mem.buffer, dcd_ep->transfer.mem.buffer, real_size);
@@ -132,7 +135,7 @@ static void __vk_usbip_usbd_transfer_recv(vk_usbip_dcd_t *usbd, vk_usbip_dcd_ep_
 {
     vk_usbip_urb_t *urb = __vk_usbip_usbd_peek_urb(dcd_ep);
     if (urb != NULL) {
-        uint_fast32_t real_size = vsf_min(urb->req.transfer_length, dcd_ep->transfer.mem.size);
+        uint_fast32_t real_size = vsf_min(urb->mem.size, dcd_ep->transfer.mem.size);
 
         if (real_size > 0) {
             memcpy(dcd_ep->transfer.mem.buffer, urb->mem.buffer, real_size);
@@ -216,6 +219,10 @@ static vsf_err_t __vk_usbip_server_submit_urb(vk_usbip_server_t *server, vk_usbi
     uint_fast8_t ep = urb->req.ep;
     vk_usbip_dcd_ep_t *dcd_ep;
     bool is_to_commit;
+
+    if (ep >= 16) {
+        return VSF_ERR_INVALID_PARAMETER;
+    }
 
     memcpy(&urb->rep, &urb->req, sizeof(urb->rep));
     urb->rep.actual_length = 0;
@@ -344,6 +351,10 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                     urb->req.seqnum = be32_to_cpu(urb->req.seqnum);
                     urb->req.ep = be32_to_cpu(urb->req.ep);
                     urb->req.transfer_length = be32_to_cpu(urb->req.transfer_length);
+                    if (urb->req.ep >= 16) {
+                        vsf_heap_free(urb);
+                        goto recv_command;
+                    }
                     if (urb->req.transfer_length) {
                         urb->dynmem.size = urb->req.transfer_length;
                         urb->dynmem.buffer = vsf_heap_malloc(urb->dynmem.size);
@@ -380,6 +391,7 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                         urb->unlink.status = 0;
                         memset(urb->unlink.zero, 0, sizeof(urb->unlink.zero));
                         __vk_usbip_server_backend_send_urb(urb);
+                        goto recv_command;
                     }
 
                     bool is_to_commit;
@@ -392,6 +404,7 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
 
                     if (is_to_dequeue) {
                         vk_usbip_dcd_ep_t *dcd_ep = __vk_usbip_usbd_get_ep_by_urb(usbd, urb);
+                        vsf_dlist_remove(vk_usbip_urb_t, urb_node, &server->urb_list, urb);
                         vsf_dlist_remove(vk_usbip_urb_t, urb_node_ep, &dcd_ep->urb_list, urb);
 
                         urb->unlink.command = cpu_to_be32(USBIP_RET_UNLINK);
@@ -403,6 +416,7 @@ static void __vk_usbip_server_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
 
                         if (is_to_commit) {
                             dcd_ep->transfer.mem.size = 0;
+                            dcd_ep->transfer.pending = false;
                             __vk_usbip_server_commit_urb(server, dcd_ep);
                         }
                     }

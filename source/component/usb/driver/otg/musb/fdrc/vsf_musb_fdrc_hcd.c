@@ -550,9 +550,9 @@ static void __vk_musb_fdrc_hcd_isrhandler(void *param)
 
 static vsf_err_t __vk_musb_fdrc_hcd_init_evthandler(vsf_eda_t *eda, vsf_evt_t evt, vk_usbh_hcd_t *hcd)
 {
-    vk_musb_fdrc_hcd_t *musb;
+    vk_musb_fdrc_hcd_t *musb = NULL;
     vk_musb_fdrc_hcd_param_t *param;
-    vk_musb_fdrc_reg_t *reg;
+    vk_musb_fdrc_reg_t *reg = NULL;
 
     VSF_USB_ASSERT(hcd != NULL);
     if (hcd->priv != NULL) {
@@ -603,7 +603,10 @@ static vsf_err_t __vk_musb_fdrc_hcd_init_evthandler(vsf_eda_t *eda, vsf_evt_t ev
         musb->state = MUSB_FDRC_HCD_STATE_WAIT_HOSTMODE;
         // fall through
     case VSF_EVT_TIMER:
-        VSF_USB_ASSERT(MUSB_FDRC_HCD_STATE_WAIT_HOSTMODE == musb->state);
+        VSF_USB_ASSERT((musb != NULL) && (reg != NULL) && (MUSB_FDRC_HCD_STATE_WAIT_HOSTMODE == musb->state));
+        if ((NULL == musb) || (NULL == reg)) {
+            return VSF_ERR_FAIL;
+        }
         if (!(reg->Common->DevCtl & MUSB_DEVCTL_HOSTMODE)) {
             vsf_teda_set_timer_ms(1);
         } else {

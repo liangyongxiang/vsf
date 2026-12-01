@@ -264,26 +264,30 @@ static void __vk_usbh_xb1_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                     uint_fast32_t len = vk_usbh_urb_get_actual_length(&urb);
                     uint8_t *data = vk_usbh_urb_peek_buffer(&urb);
 
-                    if (0 == len) {
+                    if (len < 2) {
                     } else if ((32 == len) && (data[0] == 0x02) && (data[1] == 0x20)) {
                         // Pairing request
-                        __vk_usbh_xb1_start(xb1);
+                        if (xb1->out_idle) {
+                            __vk_usbh_xb1_start(xb1);
+                        }
                     } else if ((6 == len) && (data[0] == 0x07) && (data[1] == 0x30)) {
-                        xb1->home_got = true;
                         xb1->home_seq = data[2];
                         if (xb1->out_idle) {
                             __vk_usbh_xb1_ack_home(xb1);
+                        } else {
+                            xb1->home_got = true;
                         }
                     } else if ((data[0] == 0x20) && (data[1] == 0x00)) {
                         if (len >= sizeof(vsf_usb_xb1_gamepad_in_report_t)) {
                             vsf_usbh_xb1_on_report_input(xb1, (vsf_usb_xb1_gamepad_in_report_t *)data);
                         }
                     }
+                    vk_usbh_hid_recv_report(&xb1->use_as__vk_usbh_hid_teda_t, NULL, 64);
                 }
-                vk_usbh_hid_recv_report(&xb1->use_as__vk_usbh_hid_teda_t, NULL, 64);
             } else {
                 xb1->out_idle = true;
                 if (xb1->home_got) {
+                    xb1->home_got = false;
                     __vk_usbh_xb1_ack_home(xb1);
                 } else {
                     vsf_usbh_xb1_on_report_output(xb1);

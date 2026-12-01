@@ -79,7 +79,6 @@ static void __vk_usbd_msc_error(vk_usbd_msc_t *msc, uint_fast8_t error)
     } else {
         if (cbw->dCBWDataTransferLength > 0) {
             vk_usbd_ep_stall(msc->dev, msc->ep_out);
-            return;
         }
     }
     __vk_usbd_msc_send_csw(msc);
@@ -93,7 +92,11 @@ static void __vk_usbd_msc_send_csw(void *p)
 
     csw->dCSWSignature = cpu_to_le32(USB_MSC_CSW_SIGNATURE);
     if ((csw->dCSWDataResidue > 0) && (msc->reply_len > 0)) {
-        csw->dCSWDataResidue -= msc->reply_len;
+        if (csw->dCSWDataResidue >= (uint32_t)msc->reply_len) {
+            csw->dCSWDataResidue -= msc->reply_len;
+        } else {
+            csw->dCSWDataResidue = 0;
+        }
     }
     trans->ep = msc->ep_in;
     trans->buffer = (uint8_t *)&msc->ctx.csw;
@@ -130,19 +133,19 @@ static void __vk_usbd_msc_on_cbw(void *p)
     vk_usbd_trans_t *trans = &msc->ep_stream.use_as__vk_usbd_trans_t;
     vk_scsi_t *scsi_dev;
 
-    if (!(msc->scsi_inited_mask & (1 << cbw->bCBWLUN))) {
-        vsf_eda_post_evt(&msc->eda, VSF_EVT_INIT_SCSI | cbw->bCBWLUN);
-        return;
-    }
-
     if (    (trans->size > 0)
         ||  (cbw->dCBWSignature != cpu_to_le32(USB_MSC_CBW_SIGNATURE))
         ||  (cbw->bCBWCBLength < 1) || (cbw->bCBWCBLength > 16)) {
         __vk_usbd_msc_error(msc, USB_MSC_CSW_PHASE_ERROR);
         return;
     }
-    if (cbw->bCBWLUN > msc->max_lun) {
+    if ((cbw->bCBWLUN > msc->max_lun) || (cbw->bCBWLUN > 7)) {
         __vk_usbd_msc_error(msc, USB_MSC_CSW_FAIL);
+        return;
+    }
+
+    if (!(msc->scsi_inited_mask & (1U << cbw->bCBWLUN))) {
+        vsf_eda_post_evt(&msc->eda, VSF_EVT_INIT_SCSI | cbw->bCBWLUN);
         return;
     }
 
@@ -198,7 +201,7 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                 __vk_usbd_msc_error(msc, USB_MSC_CSW_FAIL);
                 return;
             }
-            msc->scsi_inited_mask |= 1 << cbw->bCBWLUN;
+            msc->scsi_inited_mask |= 1U << cbw->bCBWLUN;
             __vk_usbd_msc_on_cbw(msc);
         } else {
             msc->reply_len = reply_len;
@@ -225,6 +228,7 @@ static void __vk_usbd_msc_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             vsf_unprotect_int(orig);
 
             if (is_data_done) {
+                msc->ctx.csw.dCSWStatus = USB_MSC_CSW_OK;
                 __vk_usbd_msc_send_csw(msc);
             }
         }
@@ -314,6 +318,13 @@ static vsf_err_t __vk_usbd_msc_request_prepare(vk_usbd_dev_t *dev, vk_usbd_ifs_t
         size = 1;
         break;
     case USB_MSC_REQ_RESET:
+        if ((request->wLength != 0) || (request->wValue != 0)) {
+            return VSF_ERR_FAIL;
+        }
+        if (msc->dev != NULL) {
+            __vk_usbd_msc_on_idle(msc);
+        }
+        break;
     default:
         return VSF_ERR_NOT_SUPPORT;
     }

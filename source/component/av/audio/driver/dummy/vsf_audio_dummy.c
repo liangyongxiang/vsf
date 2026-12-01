@@ -195,7 +195,7 @@ static void __vk_audio_dummy_playback_evthandler(vsf_stream_t *stream, void *par
     switch (evt) {
     case VSF_STREAM_ON_CONNECT:
     case VSF_STREAM_ON_IN:
-        if (playback_ctx->is_playing && (stream == audio_stream->stream)) {
+        if (playback_ctx->is_playing && (stream != NULL) && (stream == audio_stream->stream)) {
             __vsf_audio_dummy_trace(VSF_TRACE_DEBUG, "%d [audio_dummy]: play stream evthandler\r\n", vsf_systimer_get_ms());
             __vk_audio_dummy_playback(dev);
         }

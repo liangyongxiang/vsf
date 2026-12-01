@@ -126,6 +126,7 @@
 typedef struct vsf_linux_eventfd_priv_t {
     implement(vsf_linux_fd_priv_t)
     eventfd_t counter;
+    int efd_flags;
 } vsf_linux_eventfd_priv_t;
 
 typedef struct vsf_linux_signalfd_priv_t {
@@ -158,7 +159,6 @@ typedef struct vsf_linux_epollfd_priv_t {
 static int __vsf_linux_fs_fcntl(vsf_linux_fd_t *sfd, int cmd, uintptr_t arg);
 static ssize_t __vsf_linux_fs_read(vsf_linux_fd_t *sfd, void *buf, size_t count);
 static ssize_t __vsf_linux_fs_write(vsf_linux_fd_t *sfd, const void *buf, size_t count);
-static int __vsf_linux_fs_close(vsf_linux_fd_t *sfd);
 static int __vsf_linux_fs_eof(vsf_linux_fd_t *sfd);
 static int __vsf_linux_fs_setsize(vsf_linux_fd_t *sfd, off64_t size);
 static int __vsf_linux_fs_stat(vsf_linux_fd_t *sfd, struct stat *buf);
@@ -448,6 +448,18 @@ static ssize_t __vsf_linux_fs_write(vsf_linux_fd_t *sfd, const void *buf, size_t
     ssize_t result = 0;
     int32_t wsize;
 
+#if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
+    if (priv->cache_size > 0) {
+        if (priv->cache_offset < priv->cache_size) {
+            if (VSF_ERR_NONE != vk_file_seek(file, priv->cache_pos + priv->cache_offset, VSF_FILE_SEEK_SET)) {
+                return -1;
+            }
+        }
+        priv->cache_size = 0;
+        priv->cache_offset = 0;
+    }
+#endif
+
     while (count > 0) {
         vk_file_write(file, (uint8_t *)buf, count);
         wsize = (int32_t)vsf_eda_get_return_value();
@@ -464,17 +476,21 @@ static ssize_t __vsf_linux_fs_write(vsf_linux_fd_t *sfd, const void *buf, size_t
     return result;
 }
 
-static int __vsf_linux_fs_close(vsf_linux_fd_t *sfd)
+int __vsf_linux_fs_close(vsf_linux_fd_t *sfd)
 {
     vsf_linux_fs_priv_t *priv = (vsf_linux_fs_priv_t *)sfd->priv;
-    priv->file->attr &= ~VSF_FILE_ATTR_EXCL;
+    if (priv->file != NULL) {
+        priv->file->attr &= ~VSF_FILE_ATTR_EXCL;
+    }
 #if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
     if (priv->cache_buffer != NULL) {
         vsf_linux_free_res(priv->cache_buffer);
         priv->cache_buffer = NULL;
     }
 #endif
-    __vsf_linux_fs_close_do(priv->file);
+    if (priv->file != NULL) {
+        __vsf_linux_fs_close_do(priv->file);
+    }
     return 0;
 }
 
@@ -497,6 +513,16 @@ static int __vsf_linux_fs_setsize(vsf_linux_fd_t *sfd, off64_t size)
 {
     vsf_linux_fs_priv_t *priv = (vsf_linux_fs_priv_t *)sfd->priv;
     vk_file_t *file = priv->file;
+
+#if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
+    if (priv->cache_size > 0) {
+        if (priv->cache_offset < priv->cache_size) {
+            vk_file_seek(file, priv->cache_pos + priv->cache_offset, VSF_FILE_SEEK_SET);
+        }
+        priv->cache_size = 0;
+        priv->cache_offset = 0;
+    }
+#endif
 
     if (file->size != size) {
         vk_file_setsize(file, size);
@@ -598,7 +624,16 @@ int eventfd(int count, int flags)
 
     vsf_linux_eventfd_priv_t *priv = (vsf_linux_eventfd_priv_t *)sfd->priv;
     priv->counter = count;
-    priv->flags = flags;
+    priv->efd_flags = flags & EFD_SEMAPHORE;
+    if (flags & EFD_NONBLOCK) {
+        priv->flags |= O_NONBLOCK;
+    }
+    if (flags & EFD_CLOEXEC) {
+        sfd->fd_flags |= FD_CLOEXEC;
+    }
+    if (priv->counter > 0) {
+        vsf_linux_fd_set_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, vsf_protect_sched());
+    }
     vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, vsf_protect_sched());
     return sfd->fd;
 }
@@ -661,12 +696,17 @@ again:
     if (!counter) {
         goto again;
     }
-    if (priv->flags & EFD_SEMAPHORE) {
+    if (priv->efd_flags & EFD_SEMAPHORE) {
+        counter = 1;
         priv->counter--;
     } else {
         priv->counter = 0;
     }
-    vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, orig);
+    if (!priv->counter) {
+        vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, orig);
+    } else {
+        vsf_unprotect_sched(orig);
+    }
     put_unaligned_cpu64(counter, buf);
     return sizeof(counter);
 }
@@ -785,8 +825,8 @@ int __vsf_linux_epoll_tick(vsf_linux_epollfd_priv_t *epoll_priv, struct epoll_ev
             priv->events &= ~(events_triggered & ~priv->sticky_events);
             priv->events |= priv->status & events_triggered;
 
-            events->events = events_triggered;
-            events->data = node->data;
+            events[ret].events = events_triggered;
+            events[ret].data = node->data;
             ret++;
         }
         if (ret || (0 == timeout)) {
@@ -798,6 +838,11 @@ int __vsf_linux_epoll_tick(vsf_linux_epollfd_priv_t *epoll_priv, struct epoll_ev
         vsf_unprotect_sched(orig);
 
         int r = vsf_linux_trigger_pend(&trig, timeout);
+        orig = vsf_protect_sched();
+            if (epoll_priv->trigger == &trig) {
+                epoll_priv->trigger = NULL;
+            }
+        vsf_unprotect_sched(orig);
         // timeout or interrupted by signal
         if (r != 0) {
             return 0;
@@ -876,6 +921,7 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
         }
         node->data = event->data;
         node->events = event->events;
+        node->events_callback->pendind_events = node->events;
 
         events_triggered = priv->events & node->events;
         if (events_triggered) {
@@ -1270,15 +1316,23 @@ short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linu
 
 void vsf_linux_fd_set_events(vsf_linux_fd_priv_t *priv, short events, vsf_protect_t orig)
 {
+    bool locked = true;
     priv->events |= events;
     if (    (priv->events_callback[0].cb != NULL)
         &&  (priv->events_callback[0].pendind_events & priv->events)) {
+        locked = false;
         priv->events_callback[0].cb(priv, priv->events_callback[0].param, events, orig);
-    } else if (
-            (priv->events_callback[1].cb != NULL)
+    }
+    if (!locked) {
+        orig = vsf_protect_sched();
+        locked = true;
+    }
+    if (    (priv->events_callback[1].cb != NULL)
         &&  (priv->events_callback[1].pendind_events & priv->events)) {
+        locked = false;
         priv->events_callback[1].cb(priv, priv->events_callback[1].param, events, orig);
-    } else {
+    }
+    if (locked) {
         vsf_unprotect_sched(orig);
     }
 }
@@ -1346,12 +1400,32 @@ int __vsf_linux_poll_tick(struct pollfd *fds, nfds_t nfds, vsf_timeout_tick_t ti
             return ret;
         }
 
+        typedef struct __vsf_linux_poll_saved_t {
+            vsf_linux_fd_priv_t *priv;
+            const vsf_linux_fd_op_t *op;
+        } __vsf_linux_poll_saved_t;
+        __vsf_linux_poll_saved_t saved_stack[8];
+        __vsf_linux_poll_saved_t *saved = saved_stack;
+        if (nfds > dimof(saved_stack)) {
+            saved = vsf_linux_malloc_res(nfds * sizeof(__vsf_linux_poll_saved_t));
+            if (NULL == saved) {
+                vsf_unprotect_sched(orig);
+                errno = ENOMEM;
+                return -1;
+            }
+        }
+
         for (i = 0; i < nfds; i++) {
+            saved[i].priv = NULL;
+            saved[i].op = NULL;
             sfd = vsf_linux_fd_get(fds[i].fd);
             if (NULL == sfd) {
                 continue;
             }
             priv = sfd->priv;
+            saved[i].priv = priv;
+            saved[i].op = sfd->op;
+            priv->ref++;
             fds[i].events_triggered = 0;
             fds[i].trig = &fd_trigger;
             fds[i].callback = vsf_linux_fd_claim_calback(priv);
@@ -1365,17 +1439,32 @@ int __vsf_linux_poll_tick(struct pollfd *fds, nfds_t nfds, vsf_timeout_tick_t ti
         int r = vsf_linux_trigger_pend(&trig, timeout);
 
         for (i = 0; i < nfds; i++) {
-            sfd = vsf_linux_fd_get(fds[i].fd);
-            // fd maybe closed by other thread while being polled
-            if (NULL == sfd) {
+            priv = saved[i].priv;
+            if (NULL == priv) {
                 continue;
             }
-            priv = sfd->priv;
-            VSF_LINUX_ASSERT(priv != NULL);
+            bool is_to_close;
             orig = vsf_protect_sched();
                 vsf_linux_fd_release_calback(priv, fds[i].callback);
                 priv->events |= fds[i].events_triggered;
+                is_to_close = --priv->ref == 0;
             vsf_unprotect_sched(orig);
+            if (is_to_close) {
+                vsf_linux_fd_t tmp_sfd = {
+                    .fd     = fds[i].fd,
+                    .op     = saved[i].op,
+                    .priv   = priv,
+                };
+                if (tmp_sfd.op->fn_close != NULL) {
+                    tmp_sfd.op->fn_close(&tmp_sfd);
+                }
+                if (!(priv->flags & __VSF_FILE_ATTR_SHARE_PRIV)) {
+                    vsf_linux_free_res(priv);
+                }
+            }
+        }
+        if (saved != saved_stack) {
+            vsf_linux_free_res(saved);
         }
 
         // timeout or interrupted by signal
@@ -1694,13 +1783,46 @@ int dup(int oldfd)
 
 int dup2(int oldfd, int newfd)
 {
-    return fcntl(oldfd, F_DUPFD, newfd);
+    vsf_linux_fd_t *sfd = vsf_linux_fd_get(oldfd);
+    if (NULL == sfd) {
+        errno = EBADF;
+        return -1;
+    }
+    if (oldfd == newfd) {
+        return newfd;
+    }
+    if ((newfd < 0) || (newfd >= VSF_LINUX_CFG_FD_BITMAP_SIZE)) {
+        errno = EBADF;
+        return -1;
+    }
+
+    vsf_linux_fd_t *sfd_target = vsf_linux_fd_get(newfd);
+    if (sfd_target != NULL) {
+        __vsf_linux_fd_deref_priv(sfd_target);
+        __vsf_linux_fd_ref_priv(sfd->priv);
+
+        vsf_dlist_node_t node;
+        vsf_protect_t orig = vsf_protect_sched();
+            node = sfd_target->fd_node;
+            *sfd_target = *sfd;
+            sfd_target->fd = newfd;
+            sfd_target->fd_node = node;
+            sfd_target->fd_flags &= ~FD_CLOEXEC;
+        vsf_unprotect_sched(orig);
+        return sfd_target->fd;
+    } else {
+        return __vsf_linux_fd_create_ex(NULL, NULL, sfd->op, newfd, sfd->priv);
+    }
 }
 
 int dup3(int oldfd, int newfd, int flags)
 {
+    if (oldfd == newfd) {
+        errno = EINVAL;
+        return -1;
+    }
     int res = dup2(oldfd, newfd);
-    if (0 == res) {
+    if (res >= 0) {
         fcntl(newfd, F_SETFD, flags);
     }
     return res;
@@ -1897,22 +2019,22 @@ __open_again_do:
             errno = ENOTDIR;
             return -1;
         }
-        if (flags & O_APPEND) {
-            vk_file_seek(file, 0, VSF_FILE_SEEK_END);
-        }
         if (flags & O_EXCL) {
             file->attr |= VSF_FILE_ATTR_EXCL;
         }
         if (flags & O_CLOEXEC) {
             sfd->fd_flags |= FD_CLOEXEC;
         }
-        if (flags & (1 << __FD_OPENBYLINK)) {
-            sfd->fd_flags |= 1 << __FD_OPENBYLINK;
+        if (flags & (1u << __FD_OPENBYLINK)) {
+            sfd->fd_flags |= 1u << __FD_OPENBYLINK;
         }
+        file->pos = 0;
         if ((flags & O_TRUNC) && (flags & (O_RDWR | O_WRONLY))) {
             ftruncate(fd, 0);
         }
-        file->pos = 0;
+        if (flags & O_APPEND) {
+            vk_file_seek(file, 0, VSF_FILE_SEEK_END);
+        }
     }
 
 #if VSF_LINUX_CFG_LINK_FILE == ENABLED
@@ -1939,7 +2061,7 @@ __open_again_do:
             }
             close(fd);
 
-            flags |= 1 << __FD_OPENBYLINK;
+            flags |= 1u << __FD_OPENBYLINK;
             vfs_file = NULL;
             goto __open_again;
         }
@@ -2018,32 +2140,15 @@ int __fcntl_va(int fd, int cmd, va_list ap)
 
     // process generic commands
     switch (cmd) {
-    case F_DUPFD: {
-            vsf_linux_fd_t *sfd_target = vsf_linux_fd_get((int)arg);
-            if (sfd_target != NULL) {
-                // do not close original fd, because maybe the original fd is used as FILE
-                __vsf_linux_fd_deref_priv(sfd_target);
-                __vsf_linux_fd_ref_priv(sfd->priv);
-
-                vsf_dlist_node_t node;
-                vsf_protect_t orig = vsf_protect_sched();
-                    node = sfd_target->fd_node;
-                    *sfd_target = *sfd;
-                    sfd_target->fd = (int)arg;
-                    sfd_target->fd_node = node;
-                vsf_unprotect_sched(orig);
-                return sfd_target->fd;
-            } else {
-                return __vsf_linux_fd_create_ex(NULL, NULL, sfd->op, arg, sfd->priv);
-            }
-        }
+    case F_DUPFD:
+        return __vsf_linux_fd_create_ex(NULL, NULL, sfd->op, (int)arg, sfd->priv);
     case F_GETFD:
         return sfd->fd_flags;
         break;
     case F_SETFD: {
             long tmp_arg = arg;
             arg = arg ^ sfd->fd_flags;
-            sfd->fd_flags |= tmp_arg;
+            sfd->fd_flags = tmp_arg;
             result = 0;
         }
         break;
@@ -3413,7 +3518,7 @@ static int __vsf_linux_stream_close(vsf_linux_fd_t *sfd)
 static int __vsf_linux_stream_eof(vsf_linux_fd_t *sfd)
 {
     vsf_linux_stream_priv_t *priv = (vsf_linux_stream_priv_t *)sfd->priv;
-    return !vsf_stream_is_tx_connected(priv->stream_rx);
+    return !vsf_stream_is_tx_connected(priv->stream_rx) && !vsf_stream_get_data_size(priv->stream_rx);
 }
 
 static vsf_linux_fd_t * __vsf_linux_stream(vsf_stream_t *stream_rx, vsf_stream_t *stream_tx)
@@ -3520,6 +3625,7 @@ int __vsf_linux_rx_pipe_init(vsf_linux_pipe_priv_t *priv_rx, vsf_queue_stream_t 
         if (NULL == queue_stream) {
             return -1;
         }
+        memset(queue_stream, 0, sizeof(vsf_queue_stream_t));
         priv_rx->stream_rx_allocated = true;
     }
 

@@ -190,7 +190,7 @@ static ssize_t __vsf_linux_socket_unix_write(vsf_linux_fd_t *sfd, const void *bu
     if ((msg != NULL) && (msg->msg_control != NULL) && (msg->msg_controllen > 0)) {
         VSF_LINUX_ASSERT(NULL == priv->target);
         struct msghdr *tx_msg = __malloc_ex(vsf_linux_resources_process(), sizeof(*msg) + msg->msg_controllen);
-        if (NULL == priv->target) {
+        if (NULL == tx_msg) {
             return -1;
         }
 
@@ -225,6 +225,7 @@ static int __vsf_linux_socket_unix_fini(vsf_linux_socket_priv_t *socket_priv, in
         vsf_protect_t orig = vsf_protect_sched();
         priv->rw.listener->listener.backlog++;
         vsf_dlist_remove(vsf_linux_socket_unix_priv_t, sock_node, &priv->rw.listener->listener.child_list, priv);
+        priv->rw.listener = NULL;
         vsf_unprotect_sched(orig);
     }
 

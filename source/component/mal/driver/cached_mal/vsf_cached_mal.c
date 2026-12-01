@@ -30,6 +30,18 @@
 /*============================ MACROS ========================================*/
 /*============================ MACROFIED FUNCTIONS ===========================*/
 /*============================ TYPES =========================================*/
+
+enum {
+    __VSF_CACHED_MAL_WRITE_IDLE = 0,
+    __VSF_CACHED_MAL_WRITE_PASS_THROUGH,
+    __VSF_CACHED_MAL_WRITE_EVICT_ERASE,
+    __VSF_CACHED_MAL_WRITE_EVICT_WRITE,
+    __VSF_CACHED_MAL_WRITE_SYNC_ERASE,
+    __VSF_CACHED_MAL_WRITE_SYNC_WRITE,
+    __VSF_CACHED_MAL_WRITE_DIRECT_ERASE,
+    __VSF_CACHED_MAL_WRITE_DIRECT_WRITE,
+    __VSF_CACHED_MAL_WRITE_LOAD,
+};
 /*============================ PROTOTYPES ====================================*/
 
 static uint_fast32_t __vk_cached_mal_blksz(vk_mal_t *mal, uint_fast64_t addr, uint_fast32_t size, vsf_mal_op_t op);
@@ -52,7 +64,7 @@ const vk_mal_drv_t vk_cached_mal_drv = {
     .buffer             = __vk_cached_mal_buffer,
     .fini_local_size    = 4,
     .read_local_size    = 8,
-    .write_local_size   = 8,
+    .write_local_size   = 12,
     .init               = (vsf_peda_evthandler_t)vsf_peda_func(__vk_cached_mal_init),
     .fini               = (vsf_peda_evthandler_t)vsf_peda_func(__vk_cached_mal_fini),
     .read               = (vsf_peda_evthandler_t)vsf_peda_func(__vk_cached_mal_read),
@@ -114,23 +126,62 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_fini, vk_mal_fini,
 
     switch (evt) {
     case VSF_EVT_INIT:
-        if (pthis->cache_valid) {
+        if (pthis->cache_valid && (pthis->cache != NULL)) {
             vsf_local.is_sync_erasing = true;
-            vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+            vsf_err_t err = vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+            if (err < 0) {
+                vsf_heap_free(pthis->cache);
+                pthis->cache = NULL;
+                pthis->cache_valid = false;
+                vsf_eda_return(err);
+            }
         } else {
+            if (pthis->cache != NULL) {
+                vsf_heap_free(pthis->cache);
+                pthis->cache = NULL;
+            }
+            pthis->cache_valid = false;
             vsf_eda_return(VSF_ERR_NONE);
         }
         break;
-    case VSF_EVT_RETURN:
-        if (vsf_local.is_sync_erasing) {
-            vsf_local.is_sync_erasing = false;
-            vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
-            break;
-        }
+    case VSF_EVT_RETURN: {
+            int32_t result = (int32_t)vsf_eda_get_return_value();
+            if (vsf_local.is_sync_erasing) {
+                vsf_local.is_sync_erasing = false;
+                if (result < 0) {
+                    if (pthis->cache != NULL) {
+                        vsf_heap_free(pthis->cache);
+                        pthis->cache = NULL;
+                    }
+                    pthis->cache_valid = false;
+                    vsf_eda_return(result);
+                    break;
+                }
+                vsf_err_t err = vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
+                if (err < 0) {
+                    if (pthis->cache != NULL) {
+                        vsf_heap_free(pthis->cache);
+                        pthis->cache = NULL;
+                    }
+                    pthis->cache_valid = false;
+                    vsf_eda_return(err);
+                }
+                break;
+            }
 
-        vsf_heap_free(pthis->cache);
-        pthis->cache = NULL;
-        vsf_eda_return(vsf_eda_get_return_value());
+            vsf_err_t err = VSF_ERR_NONE;
+            if (result < 0) {
+                err = (vsf_err_t)result;
+            } else if ((uint32_t)result < pthis->cache_size) {
+                err = VSF_ERR_FAIL;
+            }
+            if (pthis->cache != NULL) {
+                vsf_heap_free(pthis->cache);
+                pthis->cache = NULL;
+            }
+            pthis->cache_valid = false;
+            vsf_eda_return(err);
+        }
         break;
     }
     vsf_peda_end();
@@ -227,7 +278,8 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_read, vk_mal_read,
 
 __vsf_component_peda_ifs_entry(__vk_cached_mal_write, vk_mal_write,
     uint32_t remain_size;
-    bool is_sync_erasing;
+    uint32_t pending_size;
+    uint8_t stage;
 )
 {
     vsf_peda_begin();
@@ -238,60 +290,187 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_write, vk_mal_write,
 
     switch (evt) {
     case VSF_EVT_INIT:
-        vsf_local.is_sync_erasing = false;
+        vsf_local.wsize = 0;
         cur_size = vsf_local.remain_size = vsf_local.size;
+        vsf_local.pending_size = 0;
+        vsf_local.stage = __VSF_CACHED_MAL_WRITE_IDLE;
         if (NULL == pthis->cache) {
-            vk_mal_write(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            vsf_local.stage = __VSF_CACHED_MAL_WRITE_PASS_THROUGH;
+            vsf_err_t err = vk_mal_write(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
             break;
         }
-        // fall through
-    case VSF_EVT_RETURN:
-        if (vsf_local.is_sync_erasing) {
-            vsf_local.is_sync_erasing = false;
-            pthis->cache_valid = false;
-            vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
-            break;
+        goto write_next;
+
+    case VSF_EVT_RETURN: {
+            int32_t result = (int32_t)vsf_eda_get_return_value();
+            switch (vsf_local.stage) {
+            case __VSF_CACHED_MAL_WRITE_PASS_THROUGH:
+                vsf_eda_return(result);
+                return;
+            case __VSF_CACHED_MAL_WRITE_EVICT_ERASE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_EVICT_WRITE;
+                {
+                    vsf_err_t err = vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
+                    if (err < 0) {
+                        vsf_eda_return(err);
+                    }
+                }
+                return;
+            case __VSF_CACHED_MAL_WRITE_EVICT_WRITE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                if ((uint32_t)result < pthis->cache_size) {
+                    vsf_eda_return(vsf_local.wsize > 0 ? (intptr_t)vsf_local.wsize : (intptr_t)VSF_ERR_FAIL);
+                    return;
+                }
+                pthis->cache_valid = false;
+                pthis->cache_pos = 0;
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_IDLE;
+                break;
+            case __VSF_CACHED_MAL_WRITE_SYNC_ERASE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_SYNC_WRITE;
+                {
+                    vsf_err_t err = vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
+                    if (err < 0) {
+                        vsf_eda_return(err);
+                    }
+                }
+                return;
+            case __VSF_CACHED_MAL_WRITE_SYNC_WRITE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                if ((uint32_t)result < pthis->cache_size) {
+                    vsf_eda_return(vsf_local.wsize > 0 ? (intptr_t)vsf_local.wsize : (intptr_t)VSF_ERR_FAIL);
+                    return;
+                }
+                pthis->cache_valid = false;
+                pthis->cache_pos = 0;
+                vsf_local.wsize += vsf_local.pending_size;
+                vsf_local.addr += vsf_local.pending_size;
+                vsf_local.buff += vsf_local.pending_size;
+                vsf_local.remain_size -= vsf_local.pending_size;
+                vsf_local.pending_size = 0;
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_IDLE;
+                break;
+            case __VSF_CACHED_MAL_WRITE_DIRECT_ERASE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_DIRECT_WRITE;
+                {
+                    vsf_err_t err = vk_mal_write(pthis->host_mal, pthis->cache_addr, pthis->cache_size, pthis->cache);
+                    if (err < 0) {
+                        vsf_eda_return(err);
+                    }
+                }
+                return;
+            case __VSF_CACHED_MAL_WRITE_DIRECT_WRITE:
+                if (result < 0) {
+                    vsf_eda_return(result);
+                    return;
+                }
+                {
+                    uint32_t done = vsf_min((uint32_t)result, pthis->cache_size);
+                    vsf_local.wsize += done;
+                    if (done < pthis->cache_size) {
+                        vsf_eda_return(vsf_local.wsize);
+                        return;
+                    }
+                }
+                vsf_local.addr += pthis->cache_size;
+                vsf_local.buff += pthis->cache_size;
+                vsf_local.remain_size -= pthis->cache_size;
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_IDLE;
+                break;
+            case __VSF_CACHED_MAL_WRITE_LOAD:
+                if (result < 0) {
+                    pthis->cache_valid = false;
+                    vsf_eda_return(result);
+                    return;
+                }
+                if ((uint32_t)result < pthis->cache_size) {
+                    pthis->cache_valid = false;
+                    vsf_eda_return(vsf_local.wsize > 0 ? (intptr_t)vsf_local.wsize : (intptr_t)VSF_ERR_FAIL);
+                    return;
+                }
+                pthis->cache_valid = true;
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_IDLE;
+                break;
+            default:
+                break;
+            }
         }
-        if ((NULL == pthis->cache) || (0 == cur_size)) {
-            vsf_eda_return(vsf_local.size);
+    write_next:
+        cur_addr = vsf_local.addr;
+        cur_size = vsf_local.remain_size;
+        cur_buff = vsf_local.buff;
+        if (0 == cur_size) {
+            vsf_eda_return(vsf_local.wsize);
             break;
         }
 
         if (pthis->cache_valid) {
-            if (cur_addr == pthis->cache_addr + pthis->cache_pos) {
+            if ((cur_addr == pthis->cache_addr + pthis->cache_pos) && (pthis->cache_pos < pthis->cache_size)) {
                 cur_size = vsf_min(cur_size, pthis->cache_size - pthis->cache_pos);
                 memcpy(pthis->cache + pthis->cache_pos, cur_buff, cur_size);
                 pthis->cache_pos += cur_size;
-                vsf_local.addr += cur_size;
-                vsf_local.buff += cur_size;
-                vsf_local.remain_size -= cur_size;
-
                 if (pthis->cache_pos == pthis->cache_size) {
-                sync_cache:
-                    vsf_local.is_sync_erasing = true;
-                    vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+                    vsf_local.pending_size = cur_size;
+                    vsf_local.stage = __VSF_CACHED_MAL_WRITE_SYNC_ERASE;
+                    vsf_err_t err = vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+                    if (err < 0) {
+                        vsf_eda_return(err);
+                    }
                 } else {
-                    vsf_eda_return(vsf_local.size);
+                    vsf_local.wsize += cur_size;
+                    vsf_local.addr += cur_size;
+                    vsf_local.buff += cur_size;
+                    vsf_local.remain_size -= cur_size;
+                    vsf_eda_return(vsf_local.wsize);
                 }
                 break;
             } else {
-                goto sync_cache;
+                vsf_local.stage = __VSF_CACHED_MAL_WRITE_EVICT_ERASE;
+                vsf_err_t err = vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+                if (err < 0) {
+                    vsf_eda_return(err);
+                }
+                break;
             }
         } else if (!(cur_addr % pthis->cache_size) && (cur_size >= pthis->cache_size)) {
-            cur_size = pthis->cache_size;
-            vsf_local.addr += cur_size;
-            vsf_local.buff += cur_size;
-            vsf_local.remain_size -= cur_size;
-            vsf_local.is_sync_erasing = true;
             pthis->cache_addr = cur_addr;
-            memcpy(pthis->cache, cur_buff, cur_size);
-            vk_mal_erase(pthis->host_mal, pthis->cache_addr, cur_size);
+            memcpy(pthis->cache, cur_buff, pthis->cache_size);
+            vsf_local.stage = __VSF_CACHED_MAL_WRITE_DIRECT_ERASE;
+            vsf_err_t err = vk_mal_erase(pthis->host_mal, pthis->cache_addr, pthis->cache_size);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
         } else {
             uint64_t aligned_addr = cur_addr & ~(pthis->cache_size - 1);
-            pthis->cache_valid = true;
+            pthis->cache_valid = false;
             pthis->cache_pos = cur_addr - aligned_addr;
             pthis->cache_addr = aligned_addr;
-            vk_mal_read(pthis->host_mal, aligned_addr, pthis->cache_size, pthis->cache);
+            vsf_local.stage = __VSF_CACHED_MAL_WRITE_LOAD;
+            vsf_err_t err = vk_mal_read(pthis->host_mal, aligned_addr, pthis->cache_size, pthis->cache);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
         }
         break;
     }
@@ -304,14 +483,25 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_erase, vk_mal_erase)
     vk_cached_mal_t *pthis = (vk_cached_mal_t *)&vsf_this;
 
     switch (evt) {
-    case VSF_EVT_INIT:
-        if (pthis->cache_valid && (vsf_local.addr == pthis->cache_addr) && (pthis->cache != NULL)) {
-            pthis->cache_valid = false;
+    case VSF_EVT_INIT: {
+            vsf_err_t err = vk_mal_erase(pthis->host_mal, vsf_local.addr, vsf_local.size);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
         }
-        vk_mal_erase(pthis->host_mal, vsf_local.addr, vsf_local.size);
         break;
-    case VSF_EVT_RETURN:
-        vsf_eda_return(vsf_eda_get_return_value());
+    case VSF_EVT_RETURN: {
+            vsf_err_t err = (vsf_err_t)vsf_eda_get_return_value();
+            if ((VSF_ERR_NONE == err) && pthis->cache_valid && (pthis->cache != NULL)) {
+                if (    (vsf_local.addr < pthis->cache_addr + pthis->cache_size)
+                    &&  (   (0 == vsf_local.size)
+                        ||  (vsf_local.addr >= pthis->cache_addr)
+                        ||  (pthis->cache_addr - vsf_local.addr < vsf_local.size))) {
+                    pthis->cache_valid = false;
+                }
+            }
+            vsf_eda_return(err);
+        }
         break;
     }
     vsf_peda_end();

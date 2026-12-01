@@ -51,7 +51,7 @@ const vk_mal_drv_t vk_cached_mal_drv = {
     .blksz              = __vk_cached_mal_blksz,
     .buffer             = __vk_cached_mal_buffer,
     .fini_local_size    = 4,
-    .read_local_size    = 4,
+    .read_local_size    = 8,
     .write_local_size   = 8,
     .init               = (vsf_peda_evthandler_t)vsf_peda_func(__vk_cached_mal_init),
     .fini               = (vsf_peda_evthandler_t)vsf_peda_func(__vk_cached_mal_fini),
@@ -138,6 +138,7 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_fini, vk_mal_fini,
 
 __vsf_component_peda_ifs_entry(__vk_cached_mal_read, vk_mal_read,
     uint32_t remain_size;
+    uint32_t req_size;
 )
 {
     vsf_peda_begin();
@@ -149,16 +150,35 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_read, vk_mal_read,
 
     switch (evt) {
     case VSF_EVT_INIT:
+        vsf_local.rsize = 0;
         cur_size = vsf_local.remain_size = vsf_local.size;
         if (!pthis->cache_valid) {
-            vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            vsf_local.req_size = cur_size;
+            vsf_local.remain_size = 0;
+            vsf_err_t err = vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
             break;
         }
+        goto read_next;
 
-        // fall through
-    case VSF_EVT_RETURN:
-        if (!pthis->cache_valid || (0 == cur_size)) {
-            vsf_eda_return(vsf_local.size);
+    case VSF_EVT_RETURN: {
+            int32_t result = (int32_t)vsf_eda_get_return_value();
+            if (result < 0) {
+                vsf_eda_return(result);
+                break;
+            }
+            uint32_t done = vsf_min((uint32_t)result, vsf_local.req_size);
+            vsf_local.rsize += done;
+            if ((done < vsf_local.req_size) || !pthis->cache_valid || (0 == cur_size)) {
+                vsf_eda_return(vsf_local.rsize);
+                break;
+            }
+        }
+    read_next:
+        if (0 == cur_size) {
+            vsf_eda_return(vsf_local.rsize);
             break;
         }
 
@@ -171,12 +191,17 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_read, vk_mal_read,
             vsf_local.addr += cur_size;
             vsf_local.buff += cur_size;
             vsf_local.remain_size -= cur_size;
-            vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            vsf_local.req_size = cur_size;
+            vsf_err_t err = vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+            if (err < 0) {
+                vsf_eda_return(err);
+            }
             break;
         } else {
             uint32_t offset = cur_addr - pthis->cache_addr;
             cur_size = vsf_min(cur_size, pthis->cache_size - offset);
             memcpy(cur_buff, pthis->cache + offset, cur_size);
+            vsf_local.rsize += cur_size;
             vsf_local.remain_size -= cur_size;
             cur_addr += cur_size;
             cur_buff += cur_size;
@@ -184,10 +209,14 @@ __vsf_component_peda_ifs_entry(__vk_cached_mal_read, vk_mal_read,
             cur_size = vsf_local.remain_size;
             if (cur_size > 0) {
                 vsf_local.remain_size = 0;
-                vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+                vsf_local.req_size = cur_size;
+                vsf_err_t err = vk_mal_read(pthis->host_mal, cur_addr, cur_size, cur_buff);
+                if (err < 0) {
+                    vsf_eda_return(err);
+                }
                 break;
             } else {
-                vsf_eda_return(vsf_local.size);
+                vsf_eda_return(vsf_local.rsize);
                 break;
             }
         }

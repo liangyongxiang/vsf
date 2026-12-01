@@ -211,25 +211,27 @@ static vsf_err_t __vk_virtual_scsi_rw(vk_virtual_scsi_t *pthis, uint8_t *cbd, vo
         }
         vsf_eda_return(result);
         return VSF_ERR_NONE;
-    case VSF_VIRTUAL_SCSI_DRV_PARAM_SUBCALL:
-        if (is_read) {
+    case VSF_VIRTUAL_SCSI_DRV_PARAM_SUBCALL: {
             vsf_err_t err;
-            __vsf_component_call_peda_ifs(vk_virtual_scsi_read, err, drv->param_subcall.read, 0, pthis,
-                .addr       = addr,
-                .size       = size,
-                .mem_stream = mem_stream,
-            )
-            VSF_UNUSED_PARAM(err);
-        } else {
-            vsf_err_t err;
-            __vsf_component_call_peda_ifs(vk_virtual_scsi_write, err, drv->param_subcall.write, 0, pthis,
-                .addr       = addr,
-                .size       = size,
-                .mem_stream = mem_stream,
-            )
-            VSF_UNUSED_PARAM(err);
+            if (is_read) {
+                __vsf_component_call_peda_ifs(vk_virtual_scsi_read, err, drv->param_subcall.read, 0, pthis,
+                    .addr       = addr,
+                    .size       = size,
+                    .mem_stream = mem_stream,
+                )
+            } else {
+                __vsf_component_call_peda_ifs(vk_virtual_scsi_write, err, drv->param_subcall.write, 0, pthis,
+                    .addr       = addr,
+                    .size       = size,
+                    .mem_stream = mem_stream,
+                )
+            }
+            if (err != VSF_ERR_NONE) {
+                vsf_eda_return(err);
+                return err;
+            }
+            return VSF_ERR_NOT_READY;
         }
-        return VSF_ERR_NOT_READY;
     default:
         VSF_SCSI_ASSERT(false);
         return VSF_ERR_NOT_SUPPORT;
@@ -496,9 +498,9 @@ exit_not_ready:
 __vsf_component_peda_ifs_entry(__vk_virtual_scsi_execute_stream, vk_scsi_execute_stream)
 {
     vsf_peda_begin();
+    vk_virtual_scsi_t *pthis = (vk_virtual_scsi_t *)&vsf_this;
     switch (evt) {
     case VSF_EVT_INIT: {
-            vk_virtual_scsi_t *pthis = (vk_virtual_scsi_t *)&vsf_this;
             scsi_cmd_code_t cmd_code = (scsi_cmd_code_t)(vsf_local.cbd[0] & 0x1F);
             VSF_UNUSED_PARAM(cmd_code);
             VSF_SCSI_ASSERT((SCSI_CMDCODE_READ == cmd_code) || (SCSI_CMDCODE_WRITE == cmd_code));

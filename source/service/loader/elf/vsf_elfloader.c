@@ -656,7 +656,7 @@ second_round_for_ram_base:
                     goto cleanup_and_fail;
                 }
                 if (!vsf_loader_read(target, dynstr_offset + sym.st_name, symbol_name, sizeof(symbol_name))) {
-                    return -1;
+                    goto cleanup_and_fail;
                 }
                 // a symbol name at least as long as the buffer has no room
                 // for the NUL terminator: the strlen below would read past

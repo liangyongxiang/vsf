@@ -131,7 +131,7 @@ bool vk_scsi_get_rw_param(uint8_t *cbd, uint64_t *addr, uint32_t *size)
         switch (group_code) {
         case SCSI_GROUPCODE6:
             *addr = ((uint64_t)(cbd[1] & 0x1F) << 16) | get_unaligned_be16(&cbd[2]);
-            *size = cbd[4];
+            *size = cbd[4] ? cbd[4] : 256;
             break;
         case SCSI_GROUPCODE10_1:
             *addr = get_unaligned_be32(&cbd[2]);

@@ -179,9 +179,10 @@ static vsf_evt_t __vsf_thread_wait(vsf_thread_t *pthis, vsf_thread_cb_t *cb)
             break;
         }
         if (!pthis->sig_enable) {
-            // signal handling is disabled: record the signal and keep waiting
-            pthis->sig_pending |= (VSF_KERNEL_CFG_THREAD_SIGNAL_MASK_T)1
-                << (int)(uintptr_t)vsf_eda_get_cur_msg();
+            vsf_protect_t orig = vsf_protect_int();
+                pthis->sig_pending |= (VSF_KERNEL_CFG_THREAD_SIGNAL_MASK_T)1
+                    << (int)(uintptr_t)vsf_eda_get_cur_msg();
+            vsf_unprotect_int(orig);
             continue;
         }
         if (pthis->sighandler != NULL) {
@@ -196,13 +197,13 @@ static vsf_evt_t __vsf_thread_wait(vsf_thread_t *pthis, vsf_thread_cb_t *cb)
     vsf_thread_stack_check();
 #       endif
 
-    cb->pos = &pos;
 #       if VSF_KERNEL_CFG_THREAD_SIGNAL == ENABLED
     while (true) {
         if (pthis->sig_enable) {
             __vsf_thread_check_signal(pthis);
         }
 #       endif
+        cb->pos = &pos;
         curevt = setjmp(*(cb->pos));
 
         if (!curevt) {
@@ -211,9 +212,10 @@ static vsf_evt_t __vsf_thread_wait(vsf_thread_t *pthis, vsf_thread_cb_t *cb)
 #       if VSF_KERNEL_CFG_THREAD_SIGNAL == ENABLED
         else if (VSF_EVT_SIGNAL == curevt) {
             if (!pthis->sig_enable) {
-                // signal handling is disabled: record the signal and keep waiting
-                pthis->sig_pending |= (VSF_KERNEL_CFG_THREAD_SIGNAL_MASK_T)1
-                    << (int)(uintptr_t)vsf_eda_get_cur_msg();
+                vsf_protect_t orig = vsf_protect_int();
+                    pthis->sig_pending |= (VSF_KERNEL_CFG_THREAD_SIGNAL_MASK_T)1
+                        << (int)(uintptr_t)vsf_eda_get_cur_msg();
+                vsf_unprotect_int(orig);
             } else if (pthis->sighandler != NULL) {
                 pthis->sighandler(pthis, (int)(uintptr_t)vsf_eda_get_cur_msg());
             }

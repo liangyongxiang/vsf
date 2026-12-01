@@ -119,7 +119,10 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_read, vk_mal_read)
     VSF_MAL_ASSERT(pthis != NULL);
     addr = vsf_local.addr;
     size = vsf_local.size;
-    VSF_MAL_ASSERT((size > 0) && (addr <= pthis->mem.size) && (size <= (pthis->mem.size - addr)));
+    if ((size == 0) || (pthis->mem.size < 0) || (addr > (uint_fast64_t)pthis->mem.size) || (size > ((uint_fast64_t)pthis->mem.size - addr))) {
+        vsf_eda_return(VSF_ERR_INVALID_PARAMETER);
+        return;
+    }
 
     if (vsf_local.buff != &pthis->mem.buffer[addr]) {
         memcpy(vsf_local.buff, &pthis->mem.buffer[addr], size);
@@ -138,7 +141,10 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_write, vk_mal_write)
     VSF_MAL_ASSERT(pthis != NULL);
     addr = vsf_local.addr;
     size = vsf_local.size;
-    VSF_MAL_ASSERT((size > 0) && (addr <= pthis->mem.size) && (size <= (pthis->mem.size - addr)));
+    if ((size == 0) || (pthis->mem.size < 0) || (addr > (uint_fast64_t)pthis->mem.size) || (size > ((uint_fast64_t)pthis->mem.size - addr))) {
+        vsf_eda_return(VSF_ERR_INVALID_PARAMETER);
+        return;
+    }
 
     if (vsf_local.buff != &pthis->mem.buffer[addr]) {
         memcpy(&pthis->mem.buffer[addr], vsf_local.buff, size);
@@ -162,11 +168,17 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_erase, vk_mal_erase)
     VSF_MAL_ASSERT(pthis != NULL);
     addr = vsf_local.addr;
     size = vsf_local.size;
-    VSF_MAL_ASSERT(addr <= pthis->mem.size);
-    if (size == 0) {
-        size = (uint_fast32_t)(pthis->mem.size - addr);
+    if ((pthis->mem.size < 0) || (addr > (uint_fast64_t)pthis->mem.size)) {
+        vsf_eda_return(VSF_ERR_INVALID_PARAMETER);
+        return;
     }
-    VSF_MAL_ASSERT(size <= (pthis->mem.size - addr));
+    if (size == 0) {
+        size = (uint_fast32_t)((uint_fast64_t)pthis->mem.size - addr);
+    }
+    if (size > ((uint_fast64_t)pthis->mem.size - addr)) {
+        vsf_eda_return(VSF_ERR_INVALID_PARAMETER);
+        return;
+    }
 
     if (size > 0) {
         memset(&pthis->mem.buffer[addr], 0xFF, size);

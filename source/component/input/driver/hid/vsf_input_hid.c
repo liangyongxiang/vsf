@@ -503,20 +503,20 @@ void vk_hid_free_dev(vk_input_hid_t *dev)
     vsf_slist_init(&dev->report_list);
 }
 
-static uint_fast8_t __vk_hid_get_max_input_size(vk_input_hid_t *dev)
+static uint_fast16_t __vk_hid_get_max_input_size(vk_input_hid_t *dev)
 {
     uint_fast16_t maxsize = 0;
 
     __vsf_slist_foreach_unsafe(vk_hid_report_t, report_node, &dev->report_list) {
-        if (_->bitlen > maxsize) {
+        if ((_->type == HID_ITEM_INPUT) && (_->bitlen > maxsize)) {
             maxsize = _->bitlen;
         }
     }
     maxsize = (maxsize + 7) >> 3;
-    if (dev->report_has_id) {
+    if ((maxsize > 0) && dev->report_has_id) {
         maxsize++;
     }
-    return (uint_fast8_t)maxsize;
+    return maxsize;
 }
 
 uint_fast8_t vk_hid_parse_desc(vk_input_hid_t *dev, uint8_t *desc_buf, uint_fast32_t len)
@@ -560,8 +560,12 @@ uint_fast8_t vk_hid_parse_desc(vk_input_hid_t *dev, uint8_t *desc_buf, uint_fast
     if ((desc->collection != 0) || err) {
         goto free_hid_report;
     }
+    uint_fast16_t max_input_size = __vk_hid_get_max_input_size(dev);
+    if (max_input_size > UINT8_MAX) {
+        goto free_hid_report;
+    }
     vsf_heap_free(desc);
-    return __vk_hid_get_max_input_size(dev);
+    return (uint_fast8_t)max_input_size;
 
 free_hid_report:
     vsf_heap_free(desc);

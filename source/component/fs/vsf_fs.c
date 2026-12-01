@@ -336,7 +336,10 @@ __vsf_component_peda_private_entry(__vk_file_lookup,
             break;
         }
         err = VSF_ERR_NOT_ENOUGH_RESOURCES;
+        goto do_return;
     case VSF_EVT_RETURN:
+        err = (vsf_err_t)vsf_eda_get_return_value();
+    do_return:
         if ((VSF_ERR_NONE == err) && (*vsf_local.result != NULL)) {
             (*vsf_local.result)->parent = dir;
             if ((dir->fsop == &vk_vfs_op) && (dir->attr & VSF_VFS_FILE_ATTR_MOUNTED)) {
@@ -1004,13 +1007,12 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unmount, vk_fs_unmount)
     case VSF_EVT_RETURN:
         err = (vsf_err_t)vsf_eda_get_return_value();
     do_return:
-        dir->attr &= ~VSF_VFS_FILE_ATTR_MOUNTED;
-        // the subfs fields share storage with d.child_list(union): leave
-        // them dangling and a later close/unlink of the node reads stale
-        // pointers as children(same cleanup as the failed-mount path)
-        dir->subfs.op = NULL;
-        dir->subfs.data = NULL;
-        dir->subfs.root = NULL;
+        if (VSF_ERR_NONE == err) {
+            dir->attr &= ~VSF_VFS_FILE_ATTR_MOUNTED;
+            dir->subfs.op = NULL;
+            dir->subfs.data = NULL;
+            dir->subfs.root = NULL;
+        }
         vsf_eda_return(err);
         break;
     }
@@ -1152,22 +1154,25 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unlink, vk_file_unlink)
         } else {
             vk_vfs_file_t *child = __vk_vfs_lookup_imp(dir, vsf_local.name);
             if (child != NULL) {
-                if (child->is_to_unlink) {
-                    child = NULL;
-                } else if (child->ref > 1) {
-                    // deref the ref referenced in __vk_vfs_create,
-                    //  so that __vk_vfs_close will be called when close the file
-                    __vk_file_deref(&child->use_as__vk_file_t);
-                    child->is_to_unlink = true;
-                } else {
+                bool need_free = false;
+                vsf_protect_t orig = vsf_protect_sched();
+                    if (child->is_to_unlink) {
+                        child = NULL;
+                    } else {
+                        child->is_to_unlink = true;
+                        if (child->ref > 1) {
+                            child->ref--;
+                        } else {
+                            child->ref--;
+                            vsf_dlist_remove(vk_vfs_file_t, use_as__vsf_dlist_node_t, &dir->d.child_list, child);
+                            need_free = true;
+                        }
+                    }
+                vsf_unprotect_sched(orig);
+                if (need_free) {
 #if VSF_FS_REF_TRACE == ENABLED
                     vsf_trace_debug("unlink vfs %s" VSF_TRACE_CFG_LINEEND, child->name);
 #endif
-                    // deref the ref referenced in __vk_vfs_create
-                    __vk_file_deref(&child->use_as__vk_file_t);
-                    vsf_protect_t orig = vsf_protect_sched();
-                        vsf_dlist_remove(vk_vfs_file_t, use_as__vsf_dlist_node_t, &dir->d.child_list, child);
-                    vsf_unprotect_sched(orig);
 #if VSF_USE_HEAP == ENABLED
                     if (    !(child->attr & VSF_VFS_FILE_ATTR_BOUND_TARGET)
                         &&  (NULL == child->f.callback.fn_read)
@@ -1319,7 +1324,12 @@ __vsf_component_peda_ifs_entry(__vk_vfs_setsize, vk_file_setsize)
     VSF_FS_ASSERT((file != NULL) && !(file->attr & VSF_FILE_ATTR_DIRECTORY));
     VSF_FS_ASSERT((NULL == file->f.callback.fn_read) && (NULL == file->f.callback.fn_write));
 
-    void *new_buf = vsf_heap_realloc(file->f.param, vsf_local.size);
+    if (vsf_local.size > UINT32_MAX) {
+        vsf_eda_return(VSF_ERR_INVALID_PARAMETER);
+        return;
+    }
+
+    void *new_buf = vsf_heap_realloc(file->f.param, (uint_fast32_t)vsf_local.size);
     if ((NULL == new_buf) && (vsf_local.size > 0)) {
         vsf_eda_return(VSF_ERR_NOT_ENOUGH_RESOURCES);
         return;

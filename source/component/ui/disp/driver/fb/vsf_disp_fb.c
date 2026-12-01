@@ -415,8 +415,8 @@ static void __vk_disp_fb_refresh_done(void *param, vsf_err_t err)
     vk_disp_on_ready(param);
 }
 
-void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
-        vk_disp_fb_present_done_t on_done, void *param)
+static void * __vk_disp_fb_set_front_buffer_imp(vk_disp_t *pthis, int_fast8_t idx,
+        vk_disp_fb_present_done_t on_done, void *param, bool release_copy_pending)
 {
     bool is_active = __vk_disp_fb_mux_is_active(pthis);
     pthis = __vk_disp_fb_get_real(pthis);
@@ -427,14 +427,20 @@ void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
 
     if (!is_active) {
         vsf_protect_t orig = vsf_protect_int();
-        if (disp_fb->copy_pending) {
+        if (!release_copy_pending && disp_fb->copy_pending) {
             vsf_unprotect_int(orig);
             return NULL;
         }
         next_idx = idx < 0 ? __vk_disp_fb_get_back_buffer_idx(disp_fb) : (uint8_t)idx;
         if (next_idx >= disp_fb->fb_num) {
+            if (release_copy_pending) {
+                disp_fb->copy_pending = false;
+            }
             vsf_unprotect_int(orig);
             return NULL;
+        }
+        if (release_copy_pending) {
+            disp_fb->copy_pending = false;
         }
         vsf_unprotect_int(orig);
         buffer = vk_disp_fb_get_buffer(pthis, next_idx);
@@ -445,13 +451,19 @@ void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
     }
 
     vsf_protect_t orig = vsf_protect_int();
-    if (disp_fb->copy_pending || ((on_done != NULL) && (disp_fb->pending_on_done != NULL))) {
+    if ((!release_copy_pending && disp_fb->copy_pending) || ((on_done != NULL) && (disp_fb->pending_on_done != NULL))) {
+        if (release_copy_pending) {
+            disp_fb->copy_pending = false;
+        }
         vsf_unprotect_int(orig);
         return NULL;
     }
     previous_idx = disp_fb->front_buffer_idx;
     next_idx = idx < 0 ? __vk_disp_fb_get_back_buffer_idx(disp_fb) : (uint8_t)idx;
     if (next_idx >= disp_fb->fb_num) {
+        if (release_copy_pending) {
+            disp_fb->copy_pending = false;
+        }
         vsf_unprotect_int(orig);
         return NULL;
     }
@@ -460,6 +472,9 @@ void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
         disp_fb->pending_param = param;
     }
     disp_fb->front_buffer_idx = next_idx;
+    if (release_copy_pending) {
+        disp_fb->copy_pending = false;
+    }
     vsf_unprotect_int(orig);
 
     buffer = vk_disp_fb_get_buffer(pthis, next_idx);
@@ -487,6 +502,12 @@ void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
         __vk_disp_fb_present_done(disp_fb, VSF_ERR_NONE);
     }
     return buffer;
+}
+
+void *__vk_disp_fb_set_front_buffer(vk_disp_t *pthis, int_fast8_t idx,
+        vk_disp_fb_present_done_t on_done, void *param)
+{
+    return __vk_disp_fb_set_front_buffer_imp(pthis, idx, on_done, param, false);
 }
 
 void * vk_disp_fb_get_front_buffer(vk_disp_t *pthis)
@@ -596,9 +617,9 @@ static void __vk_disp_fb_refresh_present(vk_disp_fb_t *disp_fb)
     vk_disp_t *pthis = &disp_fb->use_as__vk_disp_t;
     bool wait_done = (VSF_USE_KERNEL == ENABLED)
                   && (vk_disp_fb_get_capability(pthis) & VK_DISP_FB_CAP_PRESENT_DONE);
-    void *buffer = vk_disp_fb_set_front_buffer(pthis, -1,
+    void *buffer = __vk_disp_fb_set_front_buffer_imp(pthis, -1,
             wait_done ? __vk_disp_fb_refresh_done : NULL,
-            wait_done ? pthis : NULL);
+            wait_done ? pthis : NULL, true);
     if ((buffer == NULL) || !wait_done) {
         vk_disp_on_ready(pthis);
     }
@@ -627,9 +648,6 @@ static void __vk_disp_fb_refresh_copy_done(void *param, vsf_err_t err)
         }
         return;
     }
-    vsf_protect_t orig = vsf_protect_int();
-    disp_fb->copy_pending = false;
-    vsf_unprotect_int(orig);
     __vk_disp_fb_refresh_present(disp_fb);
 }
 

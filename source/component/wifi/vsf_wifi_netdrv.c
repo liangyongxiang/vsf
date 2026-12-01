@@ -301,6 +301,7 @@ static vsf_err_t __vk_netdrv_wifi_netlink_output(vk_netdrv_t *netdrv, void *slot
         eth_len += (uint16_t)mem.size;
     } while (netbuf_cur != NULL);
 
+    vsf_err_t err = VSF_ERR_INVALID_PARAMETER;
     if (eth_len >= __WIFI_NETDRV_ETH_HDR_SIZE) {
         bool use_qos = wifi_netdrv->wifi->bss_wmm && ((eth[0] & 0x01) == 0);
         /* Broadcast/multicast data is sent as plain Data (non-QoS) even on WMM
@@ -311,12 +312,14 @@ static vsf_err_t __vk_netdrv_wifi_netlink_output(vk_netdrv_t *netdrv, void *slot
                 eth, eth_len, wifi_netdrv->tx_frame, sizeof(wifi_netdrv->tx_frame),
                 use_qos);
         if (dot11_len > 0) {
-            vsf_wifi_tx(wifi_netdrv->wifi, wifi_netdrv->tx_frame, dot11_len);
+            err = vsf_wifi_tx(wifi_netdrv->wifi, wifi_netdrv->tx_frame, dot11_len);
+        } else {
+            err = VSF_ERR_FAIL;
         }
     }
 
-    vk_netdrv_on_outputted(netdrv, netbuf, VSF_ERR_NONE);
-    return VSF_ERR_NONE;
+    vk_netdrv_on_outputted(netdrv, netbuf, err);
+    return err;
 }
 
 /* ------------------------------------------------------------------------- *

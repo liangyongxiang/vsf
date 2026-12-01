@@ -71,7 +71,7 @@ extern "C" {
 
 #define __vsf_bitmap_get0(__bitmap_ptr, __bit)                                  \
     (((uintalu_t *)__bitmap_ptr)[(__bit) / __optimal_bit_sz] & ((uintalu_t)1 << ((__bit) & __optimal_bit_msk)))
-#define __vsf_bitmap_get1(__bitmap_ptr, __bit, __pbit_val)                      \
+#define __vsf_bitmap_get1(__bitmap_ptr, __bit, __bit_val)                       \
     do {                                                                        \
         *(&(__bit_val)) = __vsf_bitmap_get0(__bitmap_ptr, __bit);               \
     } while (0)
@@ -117,7 +117,7 @@ extern "C" {
             __vsf_bitmap_range_assign((uintalu_t *)(__bitmap_ptr), (__begin_bit), (__end_bit), 0)
 
 #define vsf_bitmap_reset(__bitmap_ptr, __bit_size)                              \
-            memset(__bitmap_ptr, 0, ((uint_fast32_t)__bit_size + 7) >> 3)
+            memset((__bitmap_ptr), 0, (((uint_fast32_t)(__bit_size) + __optimal_bit_sz - 1) / __optimal_bit_sz) * sizeof(uintalu_t))
 
 #define vsf_bitmap_ffz(__bitmap_ptr, __bit_size)                                \
             __vsf_bitmap_ffz((uintalu_t *)(__bitmap_ptr), (__bit_size))

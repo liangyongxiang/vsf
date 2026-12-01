@@ -634,10 +634,15 @@ second_round_for_ram_base:
     base = elfloader->is_xip ? (uintptr_t)target->object : (uintptr_t)elfloader->ram_base;
     if (elfloader->alloc_vplt != NULL) {
         Elf_Shdr header;
+        uint32_t dynstr_offset = 0, dynsym_offset = 0;
         uint32_t dynstr_size = vsf_elfloader_get_section(elfloader, target, ".dynstr", &header);
-        uint32_t dynstr_offset = header.sh_offset;
+        if (dynstr_size > 0) {
+            dynstr_offset = header.sh_offset;
+        }
         uint32_t dynsym_size = vsf_elfloader_get_section(elfloader, target, ".dynsym", &header);
-        uint32_t dynsym_offset = header.sh_offset;
+        if (dynsym_size > 0) {
+            dynsym_offset = header.sh_offset;
+        }
 
         if ((dynsym_size > 0) && (dynstr_size > 0)) {
             char symbol_name[VSF_ELFLOADER_CFG_MAX_SYM_LEN];

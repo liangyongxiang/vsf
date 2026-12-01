@@ -242,11 +242,14 @@ char *vsf_json_get(const char *json, const char *key)
                     }
                     cur += idx + 1;
                     cur = vsf_json_skip_space(cur);
-                    if (*cur++ != ':') {
+                    if (!cur || (*cur != ':')) {
                         return NULL;
                     }
 
-                    json = vsf_json_skip_space(cur);
+                    json = vsf_json_skip_space(cur + 1);
+                    if (!json) {
+                        return NULL;
+                    }
                     break;
                 }
             }

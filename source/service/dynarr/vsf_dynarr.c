@@ -52,9 +52,10 @@ static vsf_dynarr_table_t * __vsf_dynarr_get_table(vsf_dynarr_t *dynarr, uint_fa
 
     if (buf_idx < __vsf_dynarr_get_buf_num(dynarr)) {
         __vsf_slist_foreach_unsafe(vsf_dynarr_table_t, table_node, &dynarr->table_list) {
-            if (!table_idx--) {
+            if (0 == table_idx) {
                 return _;
             }
+            table_idx--;
         }
     }
     return NULL;
@@ -77,7 +78,7 @@ vsf_err_t vsf_dynarr_set_size(vsf_dynarr_t *dynarr, uint_fast32_t size)
 
     uint_fast16_t buf_num = (size + item_num_per_buf - 1) >> dynarr->item_num_per_buf_bitlen;
     uint_fast16_t buf_num_orig = (dynarr->length + item_num_per_buf - 1) >> dynarr->item_num_per_buf_bitlen;
-    int_fast16_t buf_num_diff = buf_num - buf_num_orig;
+    int_fast16_t buf_num_diff = (int_fast16_t)buf_num - (int_fast16_t)buf_num_orig;
 
     uint_fast32_t buffer_size = buf_num_per_table * dynarr->item_size;
     uint_fast16_t table_size = sizeof(vsf_dynarr_table_t) + sizeof(uint8_t *) * buf_num_per_table;
@@ -89,17 +90,17 @@ vsf_err_t vsf_dynarr_set_size(vsf_dynarr_t *dynarr, uint_fast32_t size)
         dynarr->length = size;
         return VSF_ERR_NONE;
     } else if (buf_num_diff > 0) {
-        buf_idx = buf_num_orig - 1;
+        buf_idx = (int_fast16_t)buf_num_orig - 1;
     } else /* if (buf_num_diff < 0) */ {
-        buf_idx = buf_num - 1;
+        buf_idx = (int_fast16_t)buf_num - 1;
     }
 
-    table = __vsf_dynarr_get_table(dynarr, buf_idx);
     if (buf_idx < 0) {
-        buf_idx = buf_num_per_table - 1;
+        buf_idx = (int_fast16_t)buf_num_per_table - 1;
         table = vsf_container_of(&dynarr->table_list, vsf_dynarr_table_t, table_node);
     } else {
-        buf_idx &= buf_num_per_table - 1;
+        table = __vsf_dynarr_get_table(dynarr, (uint_fast16_t)buf_idx);
+        buf_idx &= (int_fast16_t)(buf_num_per_table - 1);
     }
 
     if (buf_num_diff > 0) {

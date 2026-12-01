@@ -42,7 +42,7 @@ void __vsf_bitmap_range_assign(uintalu_t *bitmap_ptr, int_fast32_t begin_bit, in
 
     while (bits > 0) {
         curbits = vsf_min(bits, maxbits_per_round - offset);
-        cur_mask = value_mask >> (maxbits_per_round - curbits);
+        cur_mask = ((uintalu_t)0 - 1) >> (maxbits_per_round - curbits);
         cur_mask <<= offset;
 
         *ptr &= ~cur_mask;

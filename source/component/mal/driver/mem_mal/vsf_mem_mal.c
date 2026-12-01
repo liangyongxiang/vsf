@@ -73,6 +73,9 @@ static uint_fast32_t __vk_mem_mal_blksz(vk_mal_t *mal, uint_fast64_t addr, uint_
 static bool __vk_mem_mal_buffer(vk_mal_t *mal, uint_fast64_t addr, uint_fast32_t size, vsf_mal_op_t op, vsf_mem_t *mem)
 {
     vk_mem_mal_t *pthis = (vk_mem_mal_t *)mal;
+    if ((addr > pthis->mem.size) || (size > (pthis->mem.size - addr))) {
+        return false;
+    }
     mem->buffer = &pthis->mem.buffer[addr];
     mem->size = size;
     return true;
@@ -116,7 +119,7 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_read, vk_mal_read)
     VSF_MAL_ASSERT(pthis != NULL);
     addr = vsf_local.addr;
     size = vsf_local.size;
-    VSF_MAL_ASSERT((size > 0) && ((addr + size) <= pthis->mem.size));
+    VSF_MAL_ASSERT((size > 0) && (addr <= pthis->mem.size) && (size <= (pthis->mem.size - addr)));
 
     if (vsf_local.buff != &pthis->mem.buffer[addr]) {
         memcpy(vsf_local.buff, &pthis->mem.buffer[addr], size);
@@ -135,7 +138,7 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_write, vk_mal_write)
     VSF_MAL_ASSERT(pthis != NULL);
     addr = vsf_local.addr;
     size = vsf_local.size;
-    VSF_MAL_ASSERT((size > 0) && ((addr + size) <= pthis->mem.size));
+    VSF_MAL_ASSERT((size > 0) && (addr <= pthis->mem.size) && (size <= (pthis->mem.size - addr)));
 
     if (vsf_local.buff != &pthis->mem.buffer[addr]) {
         memcpy(&pthis->mem.buffer[addr], vsf_local.buff, size);
@@ -163,7 +166,7 @@ __vsf_component_peda_ifs_entry(__vk_mem_mal_erase, vk_mal_erase)
     if (size == 0) {
         size = (uint_fast32_t)(pthis->mem.size - addr);
     }
-    VSF_MAL_ASSERT((addr + size) <= pthis->mem.size);
+    VSF_MAL_ASSERT(size <= (pthis->mem.size - addr));
 
     if (size > 0) {
         memset(&pthis->mem.buffer[addr], 0xFF, size);

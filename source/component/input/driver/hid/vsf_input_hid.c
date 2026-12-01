@@ -373,11 +373,17 @@ static vsf_err_t __vk_hid_parse_item(vk_input_hid_t *dev,
             break;
 
         case HID_ITEM_COLLECTION:
+            if (desc->collection == UINT8_MAX) {
+                return VSF_ERR_FAIL;
+            }
             desc->collection++;
             desc->usage_num = 0;
             break;
 
         case HID_ITEM_END_COLLECTION:
+            if (desc->collection == 0) {
+                return VSF_ERR_FAIL;
+            }
             desc->collection--;
             break;
 
@@ -499,7 +505,7 @@ void vk_hid_free_dev(vk_input_hid_t *dev)
 
 static uint_fast8_t __vk_hid_get_max_input_size(vk_input_hid_t *dev)
 {
-    uint_fast8_t maxsize = 0;
+    uint_fast16_t maxsize = 0;
 
     __vsf_slist_foreach_unsafe(vk_hid_report_t, report_node, &dev->report_list) {
         if (_->bitlen > maxsize) {
@@ -510,7 +516,7 @@ static uint_fast8_t __vk_hid_get_max_input_size(vk_input_hid_t *dev)
     if (dev->report_has_id) {
         maxsize++;
     }
-    return maxsize;
+    return (uint_fast8_t)maxsize;
 }
 
 uint_fast8_t vk_hid_parse_desc(vk_input_hid_t *dev, uint8_t *desc_buf, uint_fast32_t len)
@@ -529,13 +535,26 @@ uint_fast8_t vk_hid_parse_desc(vk_input_hid_t *dev, uint8_t *desc_buf, uint_fast
     memset(dev, 0, sizeof(vk_input_hid_t));
     while (desc_buf < end) {
         if (HID_LONG_ITEM(*desc_buf)) {
+            if ((end - desc_buf) < 2) {
+                err = VSF_ERR_FAIL;
+                break;
+            }
             item_size = *(desc_buf + 1);
+            if ((end - desc_buf) < (item_size + 3)) {
+                err = VSF_ERR_FAIL;
+                break;
+            }
+            desc_buf += (item_size + 3);
         } else {
             item_size = HID_ITEM_SIZE(*desc_buf);
+            if ((end - desc_buf) < (item_size + 1)) {
+                err = VSF_ERR_FAIL;
+                break;
+            }
             err = __vk_hid_parse_item(dev, desc, HID_ITEM_TAG(*desc_buf), item_size, desc_buf + 1);
             if (err) { break; }
+            desc_buf += (item_size + 1);
         }
-        desc_buf += (item_size + 1);
     }
 
     if ((desc->collection != 0) || err) {

@@ -31,6 +31,11 @@
 #include "./__vsf_musb_fdrc_common.h"
 
 /*============================ MACROS ========================================*/
+
+#ifndef VSF_MUSB_FDRC_HCD_RESET_RETRY_MAX
+#   define VSF_MUSB_FDRC_HCD_RESET_RETRY_MAX        10
+#endif
+
 /*============================ MACROFIED FUNCTIONS ===========================*/
 /*============================ TYPES =========================================*/
 
@@ -46,6 +51,7 @@ typedef struct vk_musb_fdrc_hcd_t {
     } state;
     uint8_t epnum;
     uint8_t speed;
+    uint8_t reset_retry;
 
     // ep_in_mask and ep_out_mask is used to mask the ep_idx used
     uint16_t ep_in_mask;
@@ -58,6 +64,7 @@ typedef struct vk_musb_fdrc_hcd_t {
     // singleton device
     struct {
         vsf_slist_t urb_list;
+        vsf_slist_t free_urb_list;
     } dev_priv;
 } vk_musb_fdrc_hcd_t;
 
@@ -166,8 +173,23 @@ static void __vk_musb_fdrc_hcd_free_urb_do(vk_musb_fdrc_hcd_t *musb, vk_usbh_hcd
         vk_usbh_hcd_urb_free_buffer(urb);
         vsf_usbh_free(urb);
     } else {
+        musb_urb->is_to_free = false;
         urb->status = URB_CANCELED;
         vk_usbh_hcd_urb_complete(urb);
+    }
+}
+
+static void __vk_musb_fdrc_hcd_drain_free_urb(vk_musb_fdrc_hcd_t *musb)
+{
+    vk_musb_fdrc_urb_t *musb_urb;
+    while (true) {
+        vsf_protect_t orig = vsf_protect_int();
+        vsf_slist_remove_from_head(vk_musb_fdrc_urb_t, urb_node, &musb->dev_priv.free_urb_list, musb_urb);
+        vsf_unprotect_int(orig);
+        if (NULL == musb_urb) {
+            break;
+        }
+        __vk_musb_fdrc_hcd_free_urb_do(musb, vsf_container_of(musb_urb, vk_usbh_hcd_urb_t, priv));
     }
 }
 
@@ -355,9 +377,16 @@ static void __vsf_musb_fdrc_hcd_process_ep(vk_musb_fdrc_hcd_t *musb, uint_fast8_
     vk_musb_fdrc_urb_t *musb_urb = (vk_musb_fdrc_urb_t *)urb->priv;
 
     if (musb_urb->is_to_free) {
+        musb_urb->state = MUSB_FDRC_URB_STATE_IDLE;
+        vsf_slist_remove(vk_musb_fdrc_urb_t, urb_node, &musb->dev_priv.urb_list, musb_urb);
+        vsf_slist_add_to_head(vk_musb_fdrc_urb_t, urb_node, &musb->dev_priv.free_urb_list, musb_urb);
         vsf_unprotect_int(orig);
 
-        vsf_eda_post_msg(&musb->teda.use_as__vsf_eda_t, urb);
+        if (VSF_ERR_NONE != vsf_eda_post_msg(&musb->teda.use_as__vsf_eda_t, urb)) {
+            if ((MUSB_FDRC_HCD_STATE_WAIT_RESET != musb->state) && (MUSB_FDRC_HCD_STATE_WAIT_RESET_CLEAR != musb->state)) {
+                vsf_teda_set_timer_ex(&musb->teda, vsf_systimer_ms_to_tick(1));
+            }
+        }
     } else {
         vsf_unprotect_int(orig);
 
@@ -413,12 +442,14 @@ static void __vk_musb_fdrc_hcd_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
             ||  (MUSB_FDRC_HCD_STATE_CONNECTED == musb->state)) {
             reg->Common->FAddr = 0;
             reg->Common->Power |= MUSB_POWER_RESET;
+            musb->reset_retry = 0;
             vsf_teda_cancel_timer();
             vsf_teda_set_timer_ms(100);
             musb->state = MUSB_FDRC_HCD_STATE_WAIT_RESET;
         }
         break;
     case VSF_EVT_TIMER:
+        __vk_musb_fdrc_hcd_drain_free_urb(musb);
         switch (musb->state) {
         case MUSB_FDRC_HCD_STATE_WAIT_RESET:
             reg->Common->Power &= ~MUSB_POWER_RESET;
@@ -431,10 +462,18 @@ static void __vk_musb_fdrc_hcd_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
                 musb->speed = USB_SPEED_LOW;
             } else if (reg->Common->DevCtl & MUSB_DEVCTL_FSDEV) {
                 musb->speed = USB_SPEED_FULL;
-            } else {
-                // some device need a really long delay
-                // TODO: add a timeout here
+            } else if (musb->reset_retry < VSF_MUSB_FDRC_HCD_RESET_RETRY_MAX) {
+                musb->reset_retry++;
                 goto delay_another_100ms;
+            } else {
+                if (musb->dev != NULL) {
+                    vk_usbh_disconnect_device((vk_usbh_t *)musb->hcd, musb->dev);
+                    musb->dev = NULL;
+                }
+                reg->Common->FAddr = 0;
+                musb->state = MUSB_FDRC_HCD_STATE_WAIT_CONNECT;
+                reg->Common->IntrUSBE = MUSB_INTRUSBE_CONN;
+                break;
             }
 
             musb->state = MUSB_FDRC_HCD_STATE_CONNECTED;
@@ -458,11 +497,8 @@ static void __vk_musb_fdrc_hcd_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
 #endif
         }
         break;
-    case VSF_EVT_MESSAGE: {
-            vk_usbh_hcd_urb_t *urb = vsf_eda_get_cur_msg();
-            VSF_USB_ASSERT(urb != NULL);
-            __vk_musb_fdrc_hcd_free_urb_do(musb, urb);
-        }
+    case VSF_EVT_MESSAGE:
+        __vk_musb_fdrc_hcd_drain_free_urb(musb);
         break;
     }
 }
@@ -631,6 +667,7 @@ static void __vk_musb_fdrc_hcd_free_device(vk_usbh_hcd_t *hcd, vk_usbh_hcd_dev_t
         __vk_musb_fdrc_hcd_free_urb_do(musb, vsf_container_of(_, vk_usbh_hcd_urb_t, priv));
     }
     vsf_slist_init(&musb->dev_priv.urb_list);
+    __vk_musb_fdrc_hcd_drain_free_urb(musb);
 }
 
 static vk_usbh_hcd_urb_t * __vk_musb_fdrc_hcd_alloc_urb(vk_usbh_hcd_t *hcd)

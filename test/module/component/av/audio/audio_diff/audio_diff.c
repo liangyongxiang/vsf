@@ -53,6 +53,7 @@ typedef struct {
     vsf_callback_timer_t *armed_timer;
     uint32_t armed_us;
     uint32_t timer_add_cnt;
+    uint32_t timer_remove_cnt;
 } peda_env_t;
 
 static peda_env_t g_peda;
@@ -183,11 +184,26 @@ vsf_systimer_tick_t vsf_systimer_us_to_tick(uint_fast32_t time_us)
     return (vsf_systimer_tick_t)time_us;
 }
 
+vsf_systimer_tick_t vsf_systimer_ms_to_tick(uint_fast32_t time_ms)
+{
+    return (vsf_systimer_tick_t)(time_ms * 1000u);
+}
+
 vsf_err_t vsf_callback_timer_add(vsf_callback_timer_t *timer, vsf_systimer_tick_t tick)
 {
     g_peda.armed_timer = timer;
     g_peda.armed_us = (uint32_t)tick;
     g_peda.timer_add_cnt++;
+    return VSF_ERR_NONE;
+}
+
+vsf_err_t vsf_callback_timer_remove(vsf_callback_timer_t *timer)
+{
+    if (g_peda.armed_timer == timer) {
+        g_peda.armed_timer = NULL;
+        g_peda.armed_us = 0;
+    }
+    g_peda.timer_remove_cnt++;
     return VSF_ERR_NONE;
 }
 
@@ -649,7 +665,7 @@ static void test_boundaries_and_reentrancy(void)
     printf("[PASS] test_boundaries_and_reentrancy\n");
 }
 
-static void test_bug4_start_fail_leak(void)
+static void test_start_submit_failure_rollback(void)
 {
     peda_env_reset();
     mock_drv_reset();
@@ -669,14 +685,23 @@ static void test_bug4_start_fail_leak(void)
     g_peda.fail_next_prepare = true;
     vsf_err_t err = vk_audio_start(&dev, 0, &s_play.base, &fmt);
     CHECK(err == VSF_ERR_NOT_ENOUGH_RESOURCES);
-    CHECK(streams[0].stream == &s_play.base);
+    CHECK(streams[0].stream == NULL);
+    CHECK(g_drv.start_calls[0] == 0);
 
-    start_args_t retry = { &dev, 0, &s_play.base, &fmt };
-    CHECK(expect_assert_fired(call_start_wrapper, &retry));
-    printf("[BUG-4 CONFIRMED] vsf_audio.c:103-108 stream pointer leaked on failed vk_audio_start\n");
+    CHECK(vk_audio_start(&dev, 0, &s_play.base, &fmt) == VSF_ERR_NONE);
+    CHECK(streams[0].stream == &s_play.base);
+    CHECK(g_drv.start_calls[0] == 1);
+    CHECK(vk_audio_stop(&dev, 0) == VSF_ERR_NONE);
+    CHECK(streams[0].stream == NULL);
+    printf("[PASS] test_start_submit_failure_rollback\n");
 }
 
-static void test_bug5_stop_idle_unguarded(void)
+static void call_stop_idle_wrapper(void *dev)
+{
+    (void)vk_audio_stop(dev, 0);
+}
+
+static void test_stop_idle_assert(void)
 {
     peda_env_reset();
     mock_drv_reset();
@@ -687,13 +712,13 @@ static void test_bug5_stop_idle_unguarded(void)
     CHECK(vk_audio_init(&dev) == VSF_ERR_NONE);
 
     CHECK(streams[0].stream == NULL);
-    CHECK(vk_audio_stop(&dev, 0) == VSF_ERR_NONE);
-    CHECK(g_drv.stop_calls[0] == 1);
-    CHECK(g_drv.stop_with_null_stream_calls == 1);
-    printf("[BUG-5 CONFIRMED] vsf_audio.c:115-123 vk_audio_stop dispatches drv->stop on idle stream (stream==NULL)\n");
+    CHECK(expect_assert_fired(call_stop_idle_wrapper, &dev));
+    CHECK(g_drv.stop_calls[0] == 0);
+    CHECK(g_drv.stop_with_null_stream_calls == 0);
+    printf("[PASS] test_stop_idle_assert\n");
 }
 
-static void test_dummy_driver_bugs(void)
+static void test_dummy_driver_lifecycle(void)
 {
     peda_env_reset();
 
@@ -703,18 +728,13 @@ static void test_dummy_driver_bugs(void)
     ddev.__stream[0].stream_index = 99;
 
     CHECK(vk_audio_init(&ddev.use_as__vk_audio_dev_t) == VSF_ERR_NONE);
-    CHECK(ddev.__stream[0].stream_index == 99);
-    printf("[BUG-6 CONFIRMED] vsf_audio.c:63-68 stream_index loop runs before drv->init populates dev->stream\n");
-
-    CHECK(ddev.stream_num == 1);
-    printf("[BUG-7 CONFIRMED] vsf_audio_dummy.c:54,76,102 VSF_AUDIO_USE_CATURE typo disables capture (stream_num==1)\n");
-
-    ddev.__stream[0].stream_index = 0;
+    CHECK(ddev.stream_num == 2);
+    CHECK(ddev.stream[0].stream_index == 0 && !ddev.stream[0].dir_in1out0);
+    CHECK(ddev.stream[1].stream_index == 1 && ddev.stream[1].dir_in1out0);
 
     vk_av_control_value_t val = { .enable = true };
     CHECK(vk_audio_control(&ddev.use_as__vk_audio_dev_t, 0, VSF_AUDIO_CTRL_MUTE, val) == VSF_ERR_NONE);
-    CHECK(!g_peda.returned);
-    printf("[BUG-8 CONFIRMED] vsf_audio_dummy.c:116-120 __vk_audio_dummy_playback_control omits vsf_eda_return()\n");
+    CHECK(g_peda.returned && (vsf_err_t)g_peda.return_val == VSF_ERR_NOT_SUPPORT);
 
     mock_stream_t s_play;
     mock_stream_init(&s_play, MOCK_STREAM_CAP);
@@ -733,10 +753,10 @@ static void test_dummy_driver_bugs(void)
 
     CHECK(vk_audio_stop(&ddev.use_as__vk_audio_dev_t, 0) == VSF_ERR_NONE);
     CHECK(ddev.stream[0].stream == NULL);
-    CHECK(g_peda.armed_timer != NULL && g_peda.armed_timer->on_timer != NULL);
-    g_peda.armed_timer->on_timer(g_peda.armed_timer);
+    CHECK(g_peda.armed_timer == NULL);
+    CHECK(g_peda.timer_remove_cnt == 1);
     CHECK(!ddev.playback_ctx.is_timing);
-    printf("[BUG-9 CONFIRMED] vsf_audio_dummy.c:218-221 stop clears stream without cancelling armed timer\n");
+    printf("[PASS] test_dummy_driver_lifecycle\n");
 }
 
 static void test_dummy_stop_rx_unbind(void)
@@ -1311,9 +1331,9 @@ int main(int argc, char **argv)
     test_init_published_stream_table();
     test_control_submit_vs_completion();
     test_boundaries_and_reentrancy();
-    test_bug4_start_fail_leak();
-    test_bug5_stop_idle_unguarded();
-    test_dummy_driver_bugs();
+    test_start_submit_failure_rollback();
+    test_stop_idle_assert();
+    test_dummy_driver_lifecycle();
     test_dummy_stop_rx_unbind();
     test_ticktock_adapters();
     test_randomized_diff();

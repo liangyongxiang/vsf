@@ -689,7 +689,7 @@ static void test_bug2_crit_leak_on_desc_submit_fail(void)
            (int)g_env.ep0_crit_locked);
 }
 
-static void test_bug3_wrong_windex_on_composite(void)
+static void test_report_interface_on_composite(void)
 {
     env_reset(2);
     test_hid_desc_bundle_t b;
@@ -707,16 +707,16 @@ static void test_bug3_wrong_windex_on_composite(void)
 
     CHECK(vk_usbh_hid_send_report_req(hid, 0x0301, feat, sizeof(feat)) == VSF_ERR_NONE, "send_report_req ok");
     CHECK(g_env.last_ctrl_req.bRequest == 0x09, "SET_REPORT opcode");
-    CHECK(g_env.last_ctrl_req.wIndex == 0, "BUG-3 confirmed: SET_REPORT hardcoded wIndex=0 instead of 2");
+    CHECK(g_env.last_ctrl_req.wIndex == g_env.ifs.no, "SET_REPORT targets the probed interface");
 
     CHECK(vk_usbh_hid_recv_report_req(hid, 0x0301, feat, sizeof(feat)) == VSF_ERR_NONE, "recv_report_req ok");
     CHECK(g_env.last_ctrl_req.bRequest == 0x01, "GET_REPORT opcode");
-    CHECK(g_env.last_ctrl_req.wIndex == 0, "BUG-3 confirmed: GET_REPORT hardcoded wIndex=0 instead of 2");
+    CHECK(g_env.last_ctrl_req.wIndex == g_env.ifs.no, "GET_REPORT targets the probed interface");
 
     vk_usbh_remove_interface(&g_env.usbh, &g_env.dev, &g_env.ifs);
     cleanup_ep0_urb();
     CHECK(g_env.live_allocs == 0 && g_env.live_urb_hcd == 0, "no leaks");
-    printf("PASS test_bug3_wrong_windex_on_composite (BUG-3 confirmed: SET/GET_REPORT wIndex=0 on ifs=2)\n");
+    printf("PASS test_report_interface_on_composite\n");
 }
 
 static void test_bug4_resubmit_on_cancel_and_err(void)
@@ -1022,7 +1022,7 @@ int main(int argc, char **argv)
 
     test_normal_lifecycle_and_reports();
     test_bug2_crit_leak_on_desc_submit_fail();
-    test_bug3_wrong_windex_on_composite();
+    test_report_interface_on_composite();
     test_bug4_resubmit_on_cancel_and_err();
     test_bug5_oom_urb_alloc_buffer();
     test_bug6_zero_desc_len_stale_ep0();

@@ -24,7 +24,7 @@ module vsf_usbd_dfu_core {
   pure val GEN_STATUSES = Set("unused", "pending", "completed", "failed", "rejected", "cancelled")
   pure val START_OUTCOMES = Set("none", "async_accept", "sync_ok", "reject")
   pure val BACKEND_OUTCOMES = Set("async_accept", "sync_ok", "reject")
-  pure val STATUS_LEGAL_STATES = Set(
+  pure val GETSTATE_LEGAL_STATES = Set(
     "appIDLE",
     "appDETACH",
     "dfuIDLE",
@@ -383,47 +383,43 @@ module vsf_usbd_dfu_core {
     }
 
   action reqGetStatus =
-    if (STATUS_LEGAL_STATES.contains(s.bState)) {
-      if (s.bState == "dfuDNLOAD_SYNC") {
-        val nextSt = if (s.opPending == "dnload") "dfuDNBUSY" else "dfuDNLOAD_IDLE"
+    if (s.bState == "dfuDNLOAD_SYNC") {
+      val nextSt = if (s.opPending == "dnload") "dfuDNBUSY" else "dfuDNLOAD_IDLE"
+      val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
+      s' = { ...s, bState: nextSt, lastRespState: respSt, lastStalled: false, lastStartOutcome: "none" }
+    } else if (s.bState == "dfuMANIFEST_SYNC") {
+      if (s.opPending == "manifest") {
+        val nextSt = "dfuMANIFEST"
         val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
         s' = { ...s, bState: nextSt, lastRespState: respSt, lastStalled: false, lastStartOutcome: "none" }
-      } else if (s.bState == "dfuMANIFEST_SYNC") {
-        if (s.opPending == "manifest") {
-          val nextSt = "dfuMANIFEST"
-          val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
-          s' = { ...s, bState: nextSt, lastRespState: respSt, lastStalled: false, lastStartOutcome: "none" }
-        } else if (s.manifestTolerant) {
-          val nextSt = "dfuIDLE"
-          val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
-          s' = {
-            ...clearTransfer(s),
-            bState: nextSt,
-            lastRespState: respSt,
-            lastStalled: false,
-            lastStartOutcome: "none",
-            manifestedCount: 1,
-          }
-        } else {
-          val nextSt = "dfuMANIFEST_WAIT_RESET"
-          val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
-          s' = {
-            ...clearTransfer(s),
-            bState: nextSt,
-            lastRespState: respSt,
-            lastStalled: false,
-            lastStartOutcome: "none",
-          }
+      } else if (s.manifestTolerant) {
+        val nextSt = "dfuIDLE"
+        val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
+        s' = {
+          ...clearTransfer(s),
+          bState: nextSt,
+          lastRespState: respSt,
+          lastStalled: false,
+          lastStartOutcome: "none",
+          manifestedCount: 1,
         }
       } else {
-        s' = { ...s, lastRespState: s.bState, lastStalled: false, lastStartOutcome: "none" }
+        val nextSt = "dfuMANIFEST_WAIT_RESET"
+        val respSt = if (MODE == "mut_stale_getstatus_state") s.bState else nextSt
+        s' = {
+          ...clearTransfer(s),
+          bState: nextSt,
+          lastRespState: respSt,
+          lastStalled: false,
+          lastStartOutcome: "none",
+        }
       }
     } else {
-      s' = stallReq(s)
+      s' = { ...s, lastRespState: s.bState, lastStalled: false, lastStartOutcome: "none" }
     }
 
   action reqGetState =
-    if (STATUS_LEGAL_STATES.contains(s.bState)) {
+    if (GETSTATE_LEGAL_STATES.contains(s.bState)) {
       s' = { ...s, lastRespState: s.bState, lastStalled: false, lastStartOutcome: "none" }
     } else {
       s' = stallReq(s)
@@ -630,10 +626,7 @@ module vsf_usbd_dfu_core {
     }
   }
 
-  action legalGetStatus = all {
-    STATUS_LEGAL_STATES.contains(s.bState),
-    reqGetStatus,
-  }
+  action legalGetStatus = reqGetStatus
 
   action legalClrStatus = all {
     s.bState == "dfuERROR",

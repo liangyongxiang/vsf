@@ -235,6 +235,7 @@ static void dut_sync_from_oracle(dut_t *d, const oracle_t *o)
     d->dfu.block_idx = o->block_idx;
     d->dfu.addr = o->addr;
     d->dfu.cur_size = o->cur_size;
+    d->dfu.download_pending = o->op_pending != 0;
     g_cb.call_count = 0;
 }
 
@@ -278,7 +279,9 @@ static bool state_fields_equal(const vk_usbd_dfu_t *dfu, const oracle_t *o)
     return dfu->status.bState == o->bState
         && dfu->status.bStatus == o->bStatus
         && dfu->block_idx == o->block_idx
-        && dfu->addr == o->addr;
+        && dfu->addr == o->addr
+        && dfu->cur_size == o->cur_size
+        && dfu->download_pending == (o->op_pending != 0);
 }
 
 static void classify_getstatus_step(diff_stats_t *st, const oracle_t *pre, const oracle_t *post,
@@ -355,44 +358,26 @@ static uint32_t xorshift32(uint32_t *state)
 static void test_directed_backend_outcomes(void)
 {
     dut_t d;
-    oracle_t o;
     uint8_t payload[TEST_TRANSFER_SIZE];
     memset(payload, 0x5A, sizeof(payload));
 
     dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
-    oracle_init(&o, true, true, true);
     g_cb.mode = CB_MODE_REJECT;
     ctrl_result_t r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
                                     USB_DFUREQ_DNLOAD, 0, 0, 8, payload);
+    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
     assert(g_cb.call_count == 1);
-    bool reject_conforms = (d.dfu.status.bState == DFU_dfuERROR
-                            && d.dfu.status.bStatus == DFU_errPROG
-                            && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    bool reject_known_d7a = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE
-                             && d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                             && d.dfu.status.bStatus == DFU_OK
-                             && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    assert(reject_conforms || reject_known_d7a);
-    printf("[DIRECTED BACKEND REJECT] conforms=%d known_d7a=%d dut_state=%u dut_status=%u block=%u addr=%u\n",
-           (int)reject_conforms, (int)reject_known_d7a,
-           d.dfu.status.bState, d.dfu.status.bStatus, d.dfu.block_idx, (unsigned)d.dfu.addr);
+    assert(d.dfu.status.bState == DFU_dfuERROR && d.dfu.status.bStatus == DFU_errPROG);
+    assert(d.dfu.block_idx == 0 && d.dfu.addr == 0);
     dut_teardown(&d);
 
     dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
     g_cb.mode = CB_MODE_SYNC_OK;
     r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
                       USB_DFUREQ_DNLOAD, 0, 0, 8, payload);
-    assert(g_cb.call_count == 1);
-    bool sync_conforms = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE
-                          && d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                          && d.dfu.block_idx == 1 && d.dfu.addr == 8);
-    bool sync_known_d5c = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE
-                           && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE
-                           && d.dfu.block_idx == 1 && d.dfu.addr == 8);
-    assert(sync_conforms || sync_known_d5c);
-    printf("[DIRECTED BACKEND SYNC_OK] conforms=%d known_d5c=%d dut_state=%u block=%u addr=%u\n",
-           (int)sync_conforms, (int)sync_known_d5c,
-           d.dfu.status.bState, d.dfu.block_idx, (unsigned)d.dfu.addr);
+    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+    assert(g_cb.call_count == 1 && g_cb.last_size == 8 && g_cb.last_addr == 0 && g_cb.last_buf == d.buf);
+    assert(d.dfu.status.bState == DFU_dfuDNLOAD_SYNC && d.dfu.block_idx == 1 && d.dfu.addr == 8);
     dut_teardown(&d);
 
     dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
@@ -405,6 +390,62 @@ static void test_directed_backend_outcomes(void)
     printf("[DIRECTED BACKEND ASYNC_ACCEPT] conforms=1 dut_state=%u block=%u addr=%u\n",
            d.dfu.status.bState, d.dfu.block_idx, (unsigned)d.dfu.addr);
     dut_teardown(&d);
+}
+
+static void assert_wire_status(dut_t *d, uint8_t state, uint8_t status)
+{
+    ctrl_result_t r = dut_ctrl_xfer(d, USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+                                   USB_DFUREQ_GETSTATUS, 0, 0, sizeof(usb_dfu_status_t), NULL);
+    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+    assert(r.wire_size == sizeof(usb_dfu_status_t));
+    usb_dfu_status_t wire_status;
+    memcpy(&wire_status, r.wire_data, sizeof(wire_status));
+    assert(wire_status.bState == state && wire_status.bStatus == status);
+    assert(d->dfu.status.bState == state && d->dfu.status.bStatus == status);
+}
+
+static void test_directed_manifestation(void)
+{
+    const uint8_t out = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+    uint8_t payload[TEST_TRANSFER_SIZE] = { 0 };
+
+    for (int tolerant = 0; tolerant <= 1; tolerant++) {
+        for (int async = 0; async <= 1; async++) {
+            dut_t d;
+            dut_setup(&d, USB_DFU_PROTOCOL_DFU, tolerant ? 0x05 : 0x09, DFU_errUNKNOWN);
+            d.dev.ctrl_handler.request.bRequestType = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE;
+            d.dev.ctrl_handler.request.bRequest = USB_REQ_SET_INTERFACE;
+            d.dev.ctrl_handler.trans.use_as__vsf_mem_t.buffer = payload;
+            d.dev.ctrl_handler.trans.use_as__vsf_mem_t.size = sizeof(payload);
+            vk_usbd_dfu.request_prepare(&d.dev, &d.ifs);
+            vk_usbd_dfu.request_process(&d.dev, &d.ifs);
+            assert(d.dev.ctrl_handler.trans.use_as__vsf_mem_t.buffer == payload);
+            assert(d.dev.ctrl_handler.trans.use_as__vsf_mem_t.size == sizeof(payload));
+            assert(d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == DFU_OK);
+
+            ctrl_result_t r = dut_ctrl_xfer(&d, out, USB_DFUREQ_DNLOAD, 0, 0, sizeof(payload), payload);
+            assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            assert_wire_status(&d, DFU_dfuDNBUSY, DFU_OK);
+            assert_wire_status(&d, DFU_dfuDNBUSY, DFU_OK);
+            vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
+            assert_wire_status(&d, DFU_dfuDNLOAD_IDLE, DFU_OK);
+            assert(d.dfu.block_idx == 1 && d.dfu.addr == sizeof(payload));
+
+            g_cb.mode = async ? CB_MODE_ASYNC_ACCEPT : CB_MODE_SYNC_OK;
+            r = dut_ctrl_xfer(&d, out, USB_DFUREQ_DNLOAD, 1, 0, 0, NULL);
+            assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            assert(g_cb.call_count == 2 && g_cb.last_size == 0 && g_cb.last_addr == sizeof(payload));
+            if (async) {
+                assert_wire_status(&d, DFU_dfuMANIFEST, DFU_OK);
+                assert_wire_status(&d, DFU_dfuMANIFEST, DFU_OK);
+                vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
+            }
+            assert_wire_status(&d, tolerant ? DFU_dfuIDLE : DFU_dfuMANIFEST_WAIT_RESET, DFU_OK);
+            assert(d.dfu.block_idx == 0 && d.dfu.addr == 0);
+            dut_teardown(&d);
+        }
+    }
+    printf("[DIRECTED WIRE STATUS] synchronous/asynchronous, tolerant/non-tolerant manifestation PASS\n");
 }
 
 static void test_directed_op_generations(void)
@@ -428,7 +469,7 @@ static void test_directed_op_generations(void)
     vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
     bool stale_ignored = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
                           && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    bool stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_IDLE
+    bool stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
                                 && d.dfu.block_idx == 1 && d.dfu.addr == 8);
     assert(stale_ignored || stale_corrupted_d7b);
     printf("[DIRECTED OP_GEN ABORT+NEW+STALE_CB] conforms=%d known_d7b=%d dut_state=%u block=%u addr=%u\n",
@@ -449,7 +490,7 @@ static void test_directed_op_generations(void)
     vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
     stale_ignored = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
                      && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_IDLE
+    stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
                            && d.dfu.block_idx == 1 && d.dfu.addr == 8);
     assert(stale_ignored || stale_corrupted_d7b);
     printf("[DIRECTED OP_GEN RESET+NEW+STALE_CB] conforms=%d known_d7b=%d dut_state=%u block=%u addr=%u\n",
@@ -643,7 +684,7 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 if (d_ok == o_ok && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
                 } else if (o_ok && r.prep_err == VSF_ERR_FAIL
-                           && d.dfu.status.bState == pre.bState && d.dfu.status.bStatus == pre.bStatus
+                           && d.dfu.status.bState == DFU_dfuERROR && d.dfu.status.bStatus == DFU_errSTALLEDPKT
                            && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
                     st->kd_d6c_upload_unimplemented++;
                 } else if (!o_ok && r.prep_err == VSF_ERR_FAIL
@@ -656,28 +697,15 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                            seed, step, pre.bState, (int)o_ok);
                 }
             } else if (op == 2) {
-                bool o_ok = (pre.bState != DFU_dfuDNBUSY && pre.bState != DFU_dfuMANIFEST
-                             && pre.bState != DFU_dfuMANIFEST_WAIT_RESET);
-                uint8_t o_wire_state = pre.bState;
-                uint8_t o_wire_status = pre.bStatus;
-                if (o_ok) {
-                    if (o.bState == DFU_dfuDNLOAD_SYNC) {
-                        o.bState = (o.op_pending == 1) ? DFU_dfuDNBUSY : DFU_dfuDNLOAD_IDLE;
-                    } else if (o.bState == DFU_dfuMANIFEST_SYNC) {
-                        if (o.op_pending == 2) {
-                            o.bState = DFU_dfuMANIFEST;
-                        } else if (o.manifest_tolerant) {
-                            oracle_clear_xfer(&o);
-                            o.bState = DFU_dfuIDLE;
-                        } else {
-                            oracle_clear_xfer(&o);
-                            o.bState = DFU_dfuMANIFEST_WAIT_RESET;
-                        }
+                if (o.bState == DFU_dfuDNLOAD_SYNC) {
+                    o.bState = o.op_pending == 1 ? DFU_dfuDNBUSY : DFU_dfuDNLOAD_IDLE;
+                } else if (o.bState == DFU_dfuMANIFEST_SYNC) {
+                    if (o.op_pending == 2) {
+                        o.bState = DFU_dfuMANIFEST;
+                    } else {
+                        oracle_clear_xfer(&o);
+                        o.bState = o.manifest_tolerant ? DFU_dfuIDLE : DFU_dfuMANIFEST_WAIT_RESET;
                     }
-                    o_wire_state = o.bState;
-                    o_wire_status = o.bStatus;
-                } else {
-                    oracle_stall(&o);
                 }
 
                 ctrl_result_t r = dut_ctrl_xfer(&d, USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
@@ -687,11 +715,11 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 if (r.prep_err == VSF_ERR_NONE && r.wire_size == sizeof(wire_st)) {
                     memcpy(&wire_st, r.wire_data, sizeof(wire_st));
                 }
-                if (mut_getstatus_field && !injected_mut && o_ok && pre.bState == DFU_dfuIDLE) {
+                if (mut_getstatus_field && !injected_mut && pre.bState == DFU_dfuIDLE) {
                     wire_st.bStatus ^= 1;
                     injected_mut = true;
                 }
-                classify_getstatus_step(st, &pre, &o, o_ok, o_wire_state, o_wire_status,
+                classify_getstatus_step(st, &pre, &o, true, o.bState, o.bStatus,
                                         &r, &wire_st, &d.dfu, seed, step);
             } else if (op == 3) {
                 bool o_ok = (pre.bState != DFU_dfuDNBUSY && pre.bState != DFU_dfuMANIFEST
@@ -856,11 +884,19 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 vk_usbd_dfu_downloaded(&d.dfu, ok ? VSF_ERR_NONE : VSF_ERR_FAIL);
                 if (state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (!is_active_op
-                           && d.dfu.status.bState == (ok ? DFU_dfuDNLOAD_IDLE : DFU_dfuERROR)
-                           && d.dfu.status.bStatus == (ok ? DFU_OK : DFU_errPROG)
-                           && d.dfu.block_idx == (uint16_t)(ok ? pre.block_idx + 1 : pre.block_idx)
-                           && d.dfu.addr == (ok ? pre.addr + pre.cur_size : pre.addr)) {
+                } else if (fire_stale && pre.op_pending != 0
+                           && ((!ok && d.dfu.status.bState == DFU_dfuERROR
+                                && d.dfu.status.bStatus == (pre.op_pending == 1 ? DFU_errPROG : DFU_errFIRMWARE)
+                                && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr)
+                               || (ok && pre.op_pending == 1 && d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
+                                   && d.dfu.status.bStatus == DFU_OK && d.dfu.addr == pre.addr + pre.cur_size
+                                   && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1))
+                               || (ok && pre.op_pending == 2 && pre.bState == DFU_dfuMANIFEST
+                                   && d.dfu.status.bStatus == DFU_OK
+                                   && ((pre.manifest_tolerant && d.dfu.status.bState == DFU_dfuMANIFEST_SYNC
+                                        && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr)
+                                       || (!pre.manifest_tolerant && d.dfu.status.bState == DFU_dfuMANIFEST_WAIT_RESET
+                                           && d.dfu.block_idx == 0 && d.dfu.addr == 0))))) {
                     st->kd_d7b_stale_or_idle_complete++;
                 } else if (is_active_op && ok
                            && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE && d.dfu.status.bStatus == DFU_OK
@@ -911,6 +947,7 @@ int main(int argc, char **argv)
 
     memset(&g_cb, 0, sizeof(g_cb));
     test_directed_backend_outcomes();
+    test_directed_manifestation();
     test_directed_op_generations();
     test_mut_getstatus_single_field();
 
@@ -951,7 +988,7 @@ int main(int argc, char **argv)
            total_div == 0 ? "PASS" : "FAIL",
            (unsigned long long)total_div);
 
-    if (st.div_uncategorized != 0) {
+    if (total_div != st.kd_d6c_upload_unimplemented + st.kd_d7b_stale_or_idle_complete) {
         return 1;
     }
     if (strict_contract && total_div != 0) {

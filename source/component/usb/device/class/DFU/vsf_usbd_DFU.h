@@ -90,6 +90,8 @@ vsf_class(vk_usbd_dfu_t) {
     )
     private_member(
         usb_dfu_status_t status;
+        usb_dfu_status_t status_reply;
+        bool download_pending;
         uint16_t block_idx;
         uint16_t cur_size;
         uint32_t addr;

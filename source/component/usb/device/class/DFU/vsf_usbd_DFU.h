@@ -81,17 +81,35 @@ extern "C" {
 /*============================ MACROFIED FUNCTIONS ===========================*/
 /*============================ TYPES =========================================*/
 
+/* Zero-initialize the instance before first use. Keep it and transfer_buffer alive
+ * until every accepted download has reported completion, including after fini. */
 vsf_class(vk_usbd_dfu_t) {
     public_member(
         uint8_t protocol;
         uint8_t attribute;
         uint16_t transfer_size;
         uint8_t *transfer_buffer;
+
+        /* Synchronously read an offset in the backend's exportable image. Write
+         * at most capacity bytes and return their count in size. A short read,
+         * including zero bytes, ends the upload. */
+        vsf_err_t (*upload)(vk_usbd_dfu_t *dfu, uint32_t offset, uint8_t *buffer,
+                            uint16_t capacity, uint16_t *size);
+
+        /* Borrow buffer only until this call returns. Copy any data retained
+         * for asynchronous work, and report completion with operation. */
+        vsf_err_t (*download)(vk_usbd_dfu_t *dfu, uint64_t operation, uint32_t addr,
+                              const uint8_t *buffer, uint16_t size);
     )
     private_member(
         usb_dfu_status_t status;
         usb_dfu_status_t status_reply;
         bool download_pending;
+        bool download_buffer_owned;
+        uint64_t download_operation;
+        uint16_t upload_block_idx;
+        uint16_t upload_size;
+        uint32_t upload_addr;
         uint16_t block_idx;
         uint16_t cur_size;
         uint32_t addr;
@@ -107,7 +125,11 @@ extern const vk_usbd_class_op_t vk_usbd_dfu;
 
 /*============================ PROTOTYPES ====================================*/
 
+/* A successful start hands the buffer to the backend until this callback.
+ * Each accepted start must call it exactly once, even after ABORT or fini. */
+extern vsf_err_t vsf_usbd_dfu_download(vk_usbd_dfu_t *dfu, uint32_t addr, uint8_t *buffer, uint16_t size);
 extern void vk_usbd_dfu_downloaded(vk_usbd_dfu_t *dfu, vsf_err_t result);
+extern void vk_usbd_dfu_download_completed(vk_usbd_dfu_t *dfu, uint64_t operation, vsf_err_t result);
 
 #ifdef __cplusplus
 }

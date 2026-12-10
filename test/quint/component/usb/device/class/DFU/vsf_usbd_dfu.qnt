@@ -357,7 +357,7 @@ module vsf_usbd_dfu_core {
         and s.canUpload and wLength > 0 and wLength <= TRANSFER_SIZE
         and wValue == s.uploadBlockIdx) {
       val rem = UPLOAD_IMAGE_SIZE - s.uploadAddr
-      if (rem > wLength and s.uploadBlockIdx + 1 < MAX_BLOCKS) {
+      if (rem >= wLength) {
         s' = {
           ...s,
           bState: "dfuUPLOAD_IDLE",
@@ -655,7 +655,7 @@ module vsf_usbd_dfu_core {
       reqDnload(wv, wl, outcome)
     },
     {
-      nondet wv = oneOf(0.to(MAX_BLOCKS))
+      nondet wv = oneOf(0.to(UPLOAD_IMAGE_SIZE))
       nondet wl = oneOf(0.to(TRANSFER_SIZE + 1))
       reqUpload(wv, wl)
     },
@@ -676,8 +676,8 @@ module vsf_usbd_dfu_core {
     ALL_OPS.contains(s.opPending),
     s.blockIdx >= 0 and s.blockIdx <= MAX_BLOCKS,
     s.addr >= 0 and s.addr <= MAX_BLOCKS * TRANSFER_SIZE,
-    s.uploadBlockIdx >= 0 and s.uploadBlockIdx < MAX_BLOCKS,
-    s.uploadAddr >= 0 and s.uploadAddr < UPLOAD_IMAGE_SIZE,
+    s.uploadBlockIdx >= 0 and s.uploadBlockIdx <= s.uploadAddr,
+    s.uploadAddr >= 0 and s.uploadAddr <= UPLOAD_IMAGE_SIZE,
     s.lastRespState == "none" or ALL_STATES.contains(s.lastRespState),
     s.manifestedCount == 0 or s.manifestedCount == 1,
     s.nextGen >= 1 and s.nextGen <= MAX_GEN + 1,
@@ -808,8 +808,8 @@ module vsf_usbd_dfu_core {
     nondet blockIdx = oneOf(if (isIdleZero or bState == "dfuUPLOAD_IDLE") Set(0) else 0.to(MAX_BLOCKS))
     nondet addr = oneOf(if (blockIdx == 0) Set(0) else 0.to(blockIdx * TRANSFER_SIZE))
     nondet curSize = oneOf(if (opPending == "dnload") 1.to(TRANSFER_SIZE) else Set(0))
-    nondet uploadBlockIdx = oneOf(if (bState == "dfuUPLOAD_IDLE") 1.to(MAX_BLOCKS - 1) else Set(0))
-    nondet uploadAddr = oneOf(if (bState == "dfuUPLOAD_IDLE") 1.to(UPLOAD_IMAGE_SIZE - 1) else Set(0))
+    nondet uploadAddr = oneOf(if (bState == "dfuUPLOAD_IDLE") 1.to(UPLOAD_IMAGE_SIZE) else Set(0))
+    nondet uploadBlockIdx = oneOf(if (bState == "dfuUPLOAD_IDLE") 1.to(uploadAddr) else Set(0))
     nondet manifestDone = oneOf(if (bState == "dfuMANIFEST_SYNC" and opPending == "none") Set(true) else Set(false))
     nondet zeroLenSent = oneOf(if (bState == "dfuMANIFEST_SYNC" or bState == "dfuMANIFEST") Set(true) else if (bState == "dfuERROR") Bool else Set(false))
     nondet downloadNotified = oneOf(if (isIdleZero or bState == "dfuUPLOAD_IDLE") Set(false) else if (bState == "dfuERROR") Bool else Set(true))

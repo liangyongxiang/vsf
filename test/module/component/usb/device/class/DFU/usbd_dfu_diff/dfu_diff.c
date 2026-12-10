@@ -54,6 +54,68 @@ vsf_err_t vsf_usbd_dfu_download(vk_usbd_dfu_t *dfu, uint32_t addr, uint8_t *buff
     return VSF_ERR_NONE;
 }
 
+vsf_gint_state_t vsf_disable_interrupt(void)
+{
+    return 0;
+}
+
+vsf_gint_state_t vsf_set_interrupt(vsf_gint_state_t level)
+{
+    return level;
+}
+
+static uint64_t last_operation;
+static uint8_t retained_download[MAX_GEN_SLOTS][TEST_TRANSFER_SIZE];
+static unsigned int upload_calls;
+
+static vsf_err_t test_token_download(vk_usbd_dfu_t *dfu, uint64_t operation, uint32_t addr,
+                                     const uint8_t *buffer, uint16_t size)
+{
+    g_cb.call_count++;
+    g_cb.last_addr = addr;
+    g_cb.last_size = size;
+    last_operation = operation;
+    uint8_t *copy = retained_download[operation % MAX_GEN_SLOTS];
+    assert(size <= TEST_TRANSFER_SIZE);
+    if (g_cb.mode == CB_MODE_REJECT) {
+        g_cb.reject_count++;
+        return VSF_ERR_FAIL;
+    }
+    if (g_cb.mode == CB_MODE_SYNC_OK) {
+        g_cb.sync_ok_count++;
+        vk_usbd_dfu_download_completed(dfu, operation, VSF_ERR_NONE);
+        return VSF_ERR_NONE;
+    }
+    g_cb.async_accept_count++;
+    memcpy(copy, buffer, size);
+    return VSF_ERR_NONE;
+}
+
+static const uint8_t upload_image[TEST_UPLOAD_SIZE] = {
+    0x11, 0x37, 0x23, 0x81, 0x50, 0x67, 0x42, 0x09,
+    0x15, 0x23, 0x98, 0x4B, 0x51, 0x66, 0x07, 0xFF,
+    0x12, 0x13, 0x15, 0x18, 0x1B, 0x1F, 0x24, 0x2A,
+};
+
+static vsf_err_t test_upload(vk_usbd_dfu_t *dfu, uint32_t offset, uint8_t *buffer,
+                             uint16_t capacity, uint16_t *size)
+{
+    upload_calls++;
+    if (offset > sizeof(upload_image)) {
+        return VSF_ERR_INVALID_PARAMETER;
+    }
+    size_t remaining = sizeof(upload_image) - offset;
+    *size = remaining < capacity ? remaining : capacity;
+    memcpy(buffer, upload_image + offset, *size);
+    return VSF_ERR_NONE;
+}
+
+static vsf_err_t test_upload_error(vk_usbd_dfu_t *dfu, uint32_t offset, uint8_t *buffer,
+                                   uint16_t capacity, uint16_t *size)
+{
+    return VSF_ERR_FAIL;
+}
+
 typedef struct {
     vk_usbd_dev_t dev;
     vk_usbd_ifs_t ifs;
@@ -72,6 +134,7 @@ static void dut_setup(dut_t *d, uint8_t protocol, uint8_t attr, uint8_t poison_s
     d->dfu.attribute = attr;
     d->dfu.transfer_size = TEST_TRANSFER_SIZE;
     d->dfu.transfer_buffer = d->buf;
+    d->dfu.upload = test_upload;
     d->dfu.status.bStatus = poison_status;
 
     d->ifs.class_op = &vk_usbd_dfu;
@@ -228,51 +291,11 @@ static void oracle_reset_keep_inflight(oracle_t *o)
     o->bStatus = DFU_OK;
 }
 
-static void dut_sync_from_oracle(dut_t *d, const oracle_t *o)
-{
-    d->dfu.status.bState = o->bState;
-    d->dfu.status.bStatus = o->bStatus;
-    d->dfu.block_idx = o->block_idx;
-    d->dfu.addr = o->addr;
-    d->dfu.cur_size = o->cur_size;
-    d->dfu.download_pending = o->op_pending != 0;
-    g_cb.call_count = 0;
-}
-
 typedef struct {
     uint64_t total_steps;
     uint64_t exact_matches;
-    uint64_t kd_d1_init_keep_status;
-    uint64_t kd_d2_getstate_proc_fail;
-    uint64_t kd_d3_dnload_oversize;
-    uint64_t kd_d4_abort_clrstatus_keep_cnt;
-    uint64_t kd_d5a_getstatus_stale_wire_manifest;
-    uint64_t kd_d5b_getstatus_no_sync_transition;
-    uint64_t kd_d5c_downloaded_always_dnload_idle;
-    uint64_t kd_d6a_stall_no_error;
-    uint64_t kd_d6b_missing_state_guard;
-    uint64_t kd_d6c_upload_unimplemented;
-    uint64_t kd_d7a_backend_reject_ignored;
-    uint64_t kd_d7b_stale_or_idle_complete;
     uint64_t div_uncategorized;
 } diff_stats_t;
-
-static uint64_t stats_total_divergences(const diff_stats_t *st)
-{
-    return st->kd_d1_init_keep_status
-         + st->kd_d2_getstate_proc_fail
-         + st->kd_d3_dnload_oversize
-         + st->kd_d4_abort_clrstatus_keep_cnt
-         + st->kd_d5a_getstatus_stale_wire_manifest
-         + st->kd_d5b_getstatus_no_sync_transition
-         + st->kd_d5c_downloaded_always_dnload_idle
-         + st->kd_d6a_stall_no_error
-         + st->kd_d6b_missing_state_guard
-         + st->kd_d6c_upload_unimplemented
-         + st->kd_d7a_backend_reject_ignored
-         + st->kd_d7b_stale_or_idle_complete
-         + st->div_uncategorized;
-}
 
 static bool state_fields_equal(const vk_usbd_dfu_t *dfu, const oracle_t *o)
 {
@@ -281,66 +304,27 @@ static bool state_fields_equal(const vk_usbd_dfu_t *dfu, const oracle_t *o)
         && dfu->block_idx == o->block_idx
         && dfu->addr == o->addr
         && dfu->cur_size == o->cur_size
+        && dfu->upload_block_idx == o->upload_block_idx
+        && dfu->upload_addr == o->upload_addr
         && dfu->download_pending == (o->op_pending != 0);
 }
 
 static void classify_getstatus_step(diff_stats_t *st, const oracle_t *pre, const oracle_t *post,
-                                    bool o_ok, uint8_t o_wire_state, uint8_t o_wire_status,
                                     const ctrl_result_t *r, const usb_dfu_status_t *wire_st,
                                     const vk_usbd_dfu_t *dfu, uint32_t seed, int step)
 {
-    bool d_ok = (r->prep_err == VSF_ERR_NONE && r->proc_err == VSF_ERR_NONE);
-    if (o_ok) {
-        if (d_ok && r->wire_size == sizeof(usb_dfu_status_t)
-            && wire_st->bState == o_wire_state && wire_st->bStatus == o_wire_status
-            && state_fields_equal(dfu, post)) {
-            st->exact_matches++;
-            return;
-        }
-        if (pre->bState == DFU_dfuMANIFEST_SYNC && pre->op_pending == 2
-            && d_ok && r->wire_size == sizeof(usb_dfu_status_t)
-            && wire_st->bState == DFU_dfuMANIFEST_SYNC && wire_st->bStatus == pre->bStatus
-            && dfu->status.bState == DFU_dfuMANIFEST && dfu->status.bStatus == pre->bStatus
-            && dfu->block_idx == pre->block_idx && dfu->addr == pre->addr) {
-            st->kd_d5a_getstatus_stale_wire_manifest++;
-            return;
-        }
-        if (pre->bState == DFU_dfuDNLOAD_SYNC
-            && d_ok && r->wire_size == sizeof(usb_dfu_status_t)
-            && wire_st->bState == DFU_dfuDNLOAD_SYNC && wire_st->bStatus == pre->bStatus
-            && dfu->status.bState == DFU_dfuDNLOAD_SYNC && dfu->status.bStatus == pre->bStatus
-            && dfu->block_idx == pre->block_idx && dfu->addr == pre->addr) {
-            st->kd_d5b_getstatus_no_sync_transition++;
-            return;
-        }
-        if (pre->bState == DFU_dfuMANIFEST_SYNC && pre->op_pending == 0
-            && d_ok && r->wire_size == sizeof(usb_dfu_status_t)
-            && wire_st->bState == DFU_dfuMANIFEST_SYNC && wire_st->bStatus == pre->bStatus
-            && dfu->status.bState == DFU_dfuMANIFEST && dfu->status.bStatus == pre->bStatus
-            && dfu->block_idx == pre->block_idx && dfu->addr == pre->addr) {
-            st->kd_d5b_getstatus_no_sync_transition++;
-            return;
-        }
-    } else {
-        if (!d_ok && state_fields_equal(dfu, post)) {
-            st->exact_matches++;
-            return;
-        }
-        if ((pre->bState == DFU_dfuDNBUSY || pre->bState == DFU_dfuMANIFEST || pre->bState == DFU_dfuMANIFEST_WAIT_RESET)
-            && d_ok && r->wire_size == sizeof(usb_dfu_status_t)
-            && wire_st->bState == pre->bState && wire_st->bStatus == pre->bStatus
-            && dfu->status.bState == pre->bState && dfu->status.bStatus == pre->bStatus
-            && dfu->block_idx == pre->block_idx && dfu->addr == pre->addr) {
-            st->kd_d6b_missing_state_guard++;
-            return;
-        }
+    if (r->prep_err == VSF_ERR_NONE && r->proc_err == VSF_ERR_NONE
+        && r->wire_size == sizeof(usb_dfu_status_t) && wire_st->bState == post->bState
+        && wire_st->bStatus == post->bStatus && state_fields_equal(dfu, post)) {
+        st->exact_matches++;
+        return;
     }
 
     st->div_uncategorized++;
-    printf("[UNCATEGORIZED GETSTATUS] seed=%u step=%d pre_state=%u o_ok=%d "
+    printf("[UNCATEGORIZED GETSTATUS] seed=%u step=%d pre_state=%u "
            "wire=(%u,%u) exp_wire=(%u,%u) dut=(%u,%u,%u,%u) exp=(%u,%u,%u,%u)\n",
-           seed, step, pre->bState, (int)o_ok,
-           wire_st->bState, wire_st->bStatus, o_wire_state, o_wire_status,
+           seed, step, pre->bState,
+           wire_st->bState, wire_st->bStatus, post->bState, post->bStatus,
            dfu->status.bState, dfu->status.bStatus, dfu->block_idx, (unsigned)dfu->addr,
            post->bState, post->bStatus, post->block_idx, (unsigned)post->addr);
 }
@@ -450,53 +434,108 @@ static void test_directed_manifestation(void)
 
 static void test_directed_op_generations(void)
 {
+    const uint8_t out = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+    const uint8_t in = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+    uint8_t first[TEST_TRANSFER_SIZE];
+    uint8_t second[TEST_TRANSFER_SIZE];
+    memset(first, 0x33, sizeof(first));
+    memset(second, 0x99, sizeof(second));
+
+    for (int token_backend = 0; token_backend <= 1; token_backend++) {
+        for (int reset = 0; reset <= 1; reset++) {
+            dut_t d;
+            dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
+            if (token_backend) {
+                d.dfu.download = test_token_download;
+            }
+            ctrl_result_t r = dut_ctrl_xfer(&d, out, USB_DFUREQ_DNLOAD, 0, 0, 4, first);
+            assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            uint64_t old = last_operation;
+            if (reset) {
+                assert(vk_usbd_dfu.fini(&d.dev, &d.ifs) == VSF_ERR_NONE);
+                assert(vk_usbd_dfu.init(&d.dev, &d.ifs) == VSF_ERR_NONE);
+            } else {
+                r = dut_ctrl_xfer(&d, out, USB_DFUREQ_ABORT, 0, 0, 0, NULL);
+                assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            }
+
+            if (!token_backend) {
+                r = dut_ctrl_xfer(&d, in, USB_DFUREQ_UPLOAD, 0, 0, 8, NULL);
+                assert(r.prep_err == VSF_ERR_FAIL && r.wire_size == 0);
+                r = dut_ctrl_xfer(&d, out, USB_DFUREQ_CLRSTATUS, 0, 0, 0, NULL);
+                assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+                r = dut_ctrl_xfer(&d, out, USB_DFUREQ_DNLOAD, 0, 0, 8, second);
+                assert(r.prep_err == VSF_ERR_FAIL && r.wire_size == 0 && g_cb.call_count == 1);
+                assert(memcmp(d.buf, first, 4) == 0);
+                r = dut_ctrl_xfer(&d, out, USB_DFUREQ_CLRSTATUS, 0, 0, 0, NULL);
+                assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+                vk_usbd_dfu_downloaded(&d.dfu, reset ? VSF_ERR_NONE : VSF_ERR_FAIL);
+                assert_wire_status(&d, DFU_dfuIDLE, DFU_OK);
+            }
+
+            r = dut_ctrl_xfer(&d, out, USB_DFUREQ_DNLOAD, 0, 0, 8, second);
+            assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            assert(g_cb.call_count == 2);
+            if (token_backend) {
+                uint64_t current = last_operation;
+                assert(old != 0 && current != old);
+                assert(memcmp(retained_download[old % MAX_GEN_SLOTS], first, 4) == 0);
+                assert(memcmp(retained_download[current % MAX_GEN_SLOTS], second, 8) == 0);
+                vk_usbd_dfu_download_completed(&d.dfu, old, VSF_ERR_NONE);
+                vk_usbd_dfu_download_completed(&d.dfu, old, VSF_ERR_FAIL);
+                assert_wire_status(&d, DFU_dfuDNBUSY, DFU_OK);
+                assert(d.dfu.block_idx == 0 && d.dfu.addr == 0);
+                vk_usbd_dfu_download_completed(&d.dfu, current, VSF_ERR_NONE);
+            } else {
+                vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
+            }
+            assert_wire_status(&d, DFU_dfuDNLOAD_IDLE, DFU_OK);
+            assert(d.dfu.block_idx == 1 && d.dfu.addr == 8);
+            dut_teardown(&d);
+        }
+    }
+    puts("[DIRECTED BACKEND GENERATIONS] legacy buffer drain and token isolation after ABORT and reset PASS");
+}
+
+static void test_directed_upload(void)
+{
+    const uint8_t in = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
     dut_t d;
-    uint8_t payload[TEST_TRANSFER_SIZE];
-    memset(payload, 0x33, sizeof(payload));
 
-    dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
-    g_cb.mode = CB_MODE_ASYNC_ACCEPT;
-    ctrl_result_t r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-                                    USB_DFUREQ_DNLOAD, 0, 0, 4, payload);
-    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
-    r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-                      USB_DFUREQ_ABORT, 0, 0, 0, NULL);
-    assert(r.prep_err == VSF_ERR_NONE && d.dfu.status.bState == DFU_dfuIDLE);
-    r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-                      USB_DFUREQ_DNLOAD, 0, 0, 8, payload);
-    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
-    assert(d.dfu.status.bState == DFU_dfuDNLOAD_SYNC && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
-    bool stale_ignored = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                          && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    bool stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                                && d.dfu.block_idx == 1 && d.dfu.addr == 8);
-    assert(stale_ignored || stale_corrupted_d7b);
-    printf("[DIRECTED OP_GEN ABORT+NEW+STALE_CB] conforms=%d known_d7b=%d dut_state=%u block=%u addr=%u\n",
-           (int)stale_ignored, (int)stale_corrupted_d7b,
-           d.dfu.status.bState, d.dfu.block_idx, (unsigned)d.dfu.addr);
-    dut_teardown(&d);
+    for (int length = 8; length <= TEST_TRANSFER_SIZE; length += 8) {
+        dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x02, DFU_OK);
+        size_t offset = 0;
+        for (uint16_t block = 0; ; block++) {
+            ctrl_result_t r = dut_ctrl_xfer(&d, in, USB_DFUREQ_UPLOAD, block, 0, length, NULL);
+            assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
+            size_t remaining = sizeof(upload_image) - offset;
+            size_t expected = remaining < (size_t)length ? remaining : (size_t)length;
+            assert(r.wire_size == expected && memcmp(r.wire_data, upload_image + offset, expected) == 0);
+            if (expected < (size_t)length) {
+                assert_wire_status(&d, DFU_dfuIDLE, DFU_OK);
+                break;
+            }
+            assert_wire_status(&d, DFU_dfuUPLOAD_IDLE, DFU_OK);
+            offset += expected;
+        }
+        dut_teardown(&d);
+    }
 
-    dut_setup(&d, USB_DFU_PROTOCOL_DFU, 0x07, DFU_OK);
-    g_cb.mode = CB_MODE_ASYNC_ACCEPT;
-    r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-                      USB_DFUREQ_DNLOAD, 0, 0, 4, payload);
-    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
-    vk_usbd_dfu.fini(&d.dev, &d.ifs);
-    vk_usbd_dfu.init(&d.dev, &d.ifs);
-    r = dut_ctrl_xfer(&d, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-                      USB_DFUREQ_DNLOAD, 0, 0, 8, payload);
-    assert(r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
-    vk_usbd_dfu_downloaded(&d.dfu, VSF_ERR_NONE);
-    stale_ignored = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                     && d.dfu.block_idx == 0 && d.dfu.addr == 0);
-    stale_corrupted_d7b = (d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                           && d.dfu.block_idx == 1 && d.dfu.addr == 8);
-    assert(stale_ignored || stale_corrupted_d7b);
-    printf("[DIRECTED OP_GEN RESET+NEW+STALE_CB] conforms=%d known_d7b=%d dut_state=%u block=%u addr=%u\n",
-           (int)stale_ignored, (int)stale_corrupted_d7b,
-           d.dfu.status.bState, d.dfu.block_idx, (unsigned)d.dfu.addr);
-    dut_teardown(&d);
+    for (int scenario = 0; scenario < 3; scenario++) {
+        upload_calls = 0;
+        dut_setup(&d, USB_DFU_PROTOCOL_DFU, scenario == 0 ? 0 : 0x02, DFU_OK);
+        if (scenario == 1) {
+            d.dfu.upload = NULL;
+        } else if (scenario == 2) {
+            d.dfu.upload = test_upload_error;
+        }
+        ctrl_result_t r = dut_ctrl_xfer(&d, in, USB_DFUREQ_UPLOAD, 0, 0, 8, NULL);
+        assert(r.prep_err == VSF_ERR_FAIL && r.wire_size == 0);
+        assert(upload_calls == 0);
+        assert_wire_status(&d, DFU_dfuERROR, scenario == 2 ? DFU_errFILE : DFU_errSTALLEDPKT);
+        dut_teardown(&d);
+    }
+    puts("[DIRECTED UPLOAD] exact image bytes, short and zero termination, missing permission/backend, backend error PASS");
 }
 
 static void test_mut_getstatus_single_field(void)
@@ -518,18 +557,16 @@ static void test_mut_getstatus_single_field(void)
 
     memset(&st, 0, sizeof(st));
     wire_st.bStatus = DFU_errTARGET;
-    classify_getstatus_step(&st, &pre, &post, true, post.bState, post.bStatus, &r, &wire_st, &d.dfu, 0, 1);
+    classify_getstatus_step(&st, &pre, &post, &r, &wire_st, &d.dfu, 0, 1);
     assert(st.div_uncategorized == 1);
-    assert(st.kd_d6a_stall_no_error == 0 && st.kd_d6b_missing_state_guard == 0 && st.kd_d6c_upload_unimplemented == 0);
 
     memcpy(&wire_st, r.wire_data, sizeof(wire_st));
     memset(&st, 0, sizeof(st));
     wire_st.bState = DFU_dfuERROR;
-    classify_getstatus_step(&st, &pre, &post, true, post.bState, post.bStatus, &r, &wire_st, &d.dfu, 0, 2);
+    classify_getstatus_step(&st, &pre, &post, &r, &wire_st, &d.dfu, 0, 2);
     assert(st.div_uncategorized == 1);
-    assert(st.kd_d6a_stall_no_error == 0 && st.kd_d6b_missing_state_guard == 0 && st.kd_d6c_upload_unimplemented == 0);
 
-    printf("[SELF-TEST GETSTATUS MUT] single-field wire.bStatus & wire.bState mutations -> uncategorized=1, d6=0 (PASS)\n");
+    printf("[SELF-TEST GETSTATUS MUT] single-field wire.bStatus & wire.bState mutations -> uncategorized=1 (PASS)\n");
     dut_teardown(&d);
 }
 
@@ -549,11 +586,12 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
         oracle_t o;
         dut_setup(&d, USB_DFU_PROTOCOL_DFU, attr, DFU_OK);
         oracle_init(&o, mt, true, true);
+        d.dfu.download = test_token_download;
 
         for (int step = 0; step < 100; step++) {
             st->total_steps++;
             oracle_t pre = o;
-            dut_sync_from_oracle(&d, &pre);
+            g_cb.call_count = 0;
             uint32_t op = xorshift32(&rng) % 9;
 
             if (op == 0) {
@@ -622,38 +660,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 bool d_ok = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
                 if (d_ok == o_ok && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (o_ok && cb_mode == CB_MODE_REJECT && d_ok && g_cb.call_count == 1
-                           && d.dfu.status.bState == (wLength > 0 ? DFU_dfuDNLOAD_SYNC : DFU_dfuMANIFEST_SYNC)
-                           && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d7a_backend_reject_ignored++;
-                } else if (o_ok && cb_mode == CB_MODE_SYNC_OK && d_ok && g_cb.call_count == 1
-                           && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE && d.dfu.status.bStatus == DFU_OK
-                           && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1)
-                           && d.dfu.addr == pre.addr + wLength) {
-                    st->kd_d5c_downloaded_always_dnload_idle++;
-                } else if (!o_ok && wValue != pre.block_idx && r.prep_err == VSF_ERR_FAIL
-                           && d.dfu.status.bState == pre.bState && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6a_stall_no_error++;
-                } else if (!o_ok && wValue == pre.block_idx && wLength > TEST_TRANSFER_SIZE && d_ok && g_cb.call_count == 1
-                           && g_cb.last_size == wLength
-                           && ((cb_mode == CB_MODE_SYNC_OK
-                                && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE && d.dfu.status.bStatus == DFU_OK
-                                && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1) && d.dfu.addr == pre.addr + wLength)
-                               || (cb_mode != CB_MODE_SYNC_OK
-                                   && d.dfu.status.bState == DFU_dfuDNLOAD_SYNC && d.dfu.status.bStatus == pre.bStatus
-                                   && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr))) {
-                    st->kd_d3_dnload_oversize++;
-                } else if (!o_ok && wValue == pre.block_idx && wLength <= TEST_TRANSFER_SIZE && d_ok && g_cb.call_count == 1
-                           && ((cb_mode == CB_MODE_SYNC_OK
-                                && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE && d.dfu.status.bStatus == DFU_OK
-                                && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1) && d.dfu.addr == pre.addr + wLength)
-                               || (cb_mode != CB_MODE_SYNC_OK
-                                   && d.dfu.status.bState == (wLength > 0 ? DFU_dfuDNLOAD_SYNC : DFU_dfuMANIFEST_SYNC)
-                                   && d.dfu.status.bStatus == pre.bStatus
-                                   && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr))) {
-                    st->kd_d6b_missing_state_guard++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED DNLOAD] seed=%u step=%d pre=%u wv=%u wl=%u mode=%d\n",
@@ -661,11 +667,14 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 }
             } else if (op == 1) {
                 uint16_t wValue = pre.upload_block_idx;
-                uint16_t wLength = 8;
+                uint16_t wLength = (xorshift32(&rng) & 1u) ? 8 : TEST_TRANSFER_SIZE;
                 bool o_ok = (pre.bState == DFU_dfuIDLE || pre.bState == DFU_dfuUPLOAD_IDLE)
                     && pre.can_upload && wLength > 0 && wLength <= TEST_TRANSFER_SIZE && wValue == pre.upload_block_idx;
+                uint32_t wire_size = 0;
                 if (o_ok) {
-                    if (TEST_UPLOAD_SIZE - o.upload_addr > wLength) {
+                    uint32_t remaining = TEST_UPLOAD_SIZE - o.upload_addr;
+                    wire_size = remaining < wLength ? remaining : wLength;
+                    if (wire_size == wLength) {
                         o.bState = DFU_dfuUPLOAD_IDLE;
                         o.upload_addr += wLength;
                         o.upload_block_idx++;
@@ -681,16 +690,10 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 ctrl_result_t r = dut_ctrl_xfer(&d, USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
                                                 USB_DFUREQ_UPLOAD, wValue, 0, wLength, NULL);
                 bool d_ok = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
-                if (d_ok == o_ok && state_fields_equal(&d.dfu, &o)) {
+                if (d_ok == o_ok && r.wire_size == wire_size
+                    && memcmp(r.wire_data, upload_image + pre.upload_addr, wire_size) == 0
+                    && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (o_ok && r.prep_err == VSF_ERR_FAIL
-                           && d.dfu.status.bState == DFU_dfuERROR && d.dfu.status.bStatus == DFU_errSTALLEDPKT
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6c_upload_unimplemented++;
-                } else if (!o_ok && r.prep_err == VSF_ERR_FAIL
-                           && d.dfu.status.bState == pre.bState && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6a_stall_no_error++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED UPLOAD] seed=%u step=%d pre=%u o_ok=%d\n",
@@ -719,7 +722,7 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                     wire_st.bStatus ^= 1;
                     injected_mut = true;
                 }
-                classify_getstatus_step(st, &pre, &o, true, o.bState, o.bStatus,
+                classify_getstatus_step(st, &pre, &o,
                                         &r, &wire_st, &d.dfu, seed, step);
             } else if (op == 3) {
                 bool o_ok = (pre.bState != DFU_dfuDNBUSY && pre.bState != DFU_dfuMANIFEST
@@ -733,15 +736,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 if (d_ok == o_ok && (!o_ok || (r.wire_size == 1 && r.wire_data[0] == pre.bState))
                     && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (o_ok && r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_FAIL
-                           && r.wire_size == 1 && r.wire_data[0] == pre.bState
-                           && state_fields_equal(&d.dfu, &o)) {
-                    st->kd_d2_getstate_proc_fail++;
-                } else if (!o_ok && r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_FAIL
-                           && r.wire_size == 1 && r.wire_data[0] == pre.bState
-                           && d.dfu.status.bState == pre.bState && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6b_missing_state_guard++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED GETSTATE] seed=%u step=%d pre=%u o_ok=%d\n",
@@ -761,13 +755,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 bool d_ok = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
                 if (d_ok == o_ok && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (o_ok && d_ok && d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == DFU_OK
-                           && (pre.block_idx != 0 || pre.addr != 0)
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d4_abort_clrstatus_keep_cnt++;
-                } else if (!o_ok && d_ok && d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == DFU_OK
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6b_missing_state_guard++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED CLRSTATUS] seed=%u step=%d pre=%u o_ok=%d\n",
@@ -789,13 +776,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 bool d_ok = (r.prep_err == VSF_ERR_NONE && r.proc_err == VSF_ERR_NONE);
                 if (d_ok == o_ok && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (o_ok && d_ok && d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == pre.bStatus
-                           && (pre.block_idx != 0 || pre.addr != 0)
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d4_abort_clrstatus_keep_cnt++;
-                } else if (!o_ok && d_ok && d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6b_missing_state_guard++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED ABORT] seed=%u step=%d pre=%u o_ok=%d\n",
@@ -807,10 +787,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                                                 USB_DFUREQ_DETACH, 0, 0, 0, NULL);
                 if (r.prep_err == VSF_ERR_FAIL && state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (r.prep_err == VSF_ERR_FAIL
-                           && d.dfu.status.bState == pre.bState && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d6a_stall_no_error++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED DETACH] seed=%u step=%d pre=%u\n",
@@ -823,19 +799,20 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                     stale_mask &= ~(1u << (o.active_op_gen % MAX_GEN_SLOTS));
                 }
                 bool fire_stale = (stale_mask != 0) && ((xorshift32(&rng) & 1u) != 0);
-                bool is_active_op = false;
+                uint64_t operation = 0;
 
                 if (fire_stale) {
                     for (uint32_t slot = 0; slot < MAX_GEN_SLOTS; slot++) {
                         if ((stale_mask & (1u << slot)) != 0) {
                             o.in_flight_mask &= ~(1u << slot);
+                            operation = o.next_gen - 1 - ((o.next_gen - 1 - slot) % MAX_GEN_SLOTS);
                             break;
                         }
                     }
                 } else if (o.active_op_gen > 0 && o.op_pending == 1
                            && (o.bState == DFU_dfuDNLOAD_SYNC || o.bState == DFU_dfuDNBUSY)) {
                     uint32_t slot = o.active_op_gen % MAX_GEN_SLOTS;
-                    is_active_op = true;
+                    operation = o.active_op_gen;
                     o.in_flight_mask &= ~(1u << slot);
                     o.active_op_gen = 0;
                     o.op_pending = 0;
@@ -855,7 +832,7 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 } else if (o.active_op_gen > 0 && o.op_pending == 2
                            && (o.bState == DFU_dfuMANIFEST_SYNC || o.bState == DFU_dfuMANIFEST)) {
                     uint32_t slot = o.active_op_gen % MAX_GEN_SLOTS;
-                    is_active_op = true;
+                    operation = o.active_op_gen;
                     o.in_flight_mask &= ~(1u << slot);
                     o.active_op_gen = 0;
                     o.op_pending = 0;
@@ -881,36 +858,13 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                     }
                 }
 
-                vk_usbd_dfu_downloaded(&d.dfu, ok ? VSF_ERR_NONE : VSF_ERR_FAIL);
+                vk_usbd_dfu_download_completed(&d.dfu, operation, ok ? VSF_ERR_NONE : VSF_ERR_FAIL);
                 if (state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (fire_stale && pre.op_pending != 0
-                           && ((!ok && d.dfu.status.bState == DFU_dfuERROR
-                                && d.dfu.status.bStatus == (pre.op_pending == 1 ? DFU_errPROG : DFU_errFIRMWARE)
-                                && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr)
-                               || (ok && pre.op_pending == 1 && d.dfu.status.bState == DFU_dfuDNLOAD_SYNC
-                                   && d.dfu.status.bStatus == DFU_OK && d.dfu.addr == pre.addr + pre.cur_size
-                                   && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1))
-                               || (ok && pre.op_pending == 2 && pre.bState == DFU_dfuMANIFEST
-                                   && d.dfu.status.bStatus == DFU_OK
-                                   && ((pre.manifest_tolerant && d.dfu.status.bState == DFU_dfuMANIFEST_SYNC
-                                        && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr)
-                                       || (!pre.manifest_tolerant && d.dfu.status.bState == DFU_dfuMANIFEST_WAIT_RESET
-                                           && d.dfu.block_idx == 0 && d.dfu.addr == 0))))) {
-                    st->kd_d7b_stale_or_idle_complete++;
-                } else if (is_active_op && ok
-                           && d.dfu.status.bState == DFU_dfuDNLOAD_IDLE && d.dfu.status.bStatus == DFU_OK
-                           && d.dfu.block_idx == (uint16_t)(pre.block_idx + 1)
-                           && d.dfu.addr == pre.addr + pre.cur_size) {
-                    st->kd_d5c_downloaded_always_dnload_idle++;
-                } else if (is_active_op && !ok && pre.op_pending == 2
-                           && d.dfu.status.bState == DFU_dfuERROR && d.dfu.status.bStatus == DFU_errPROG
-                           && d.dfu.block_idx == pre.block_idx && d.dfu.addr == pre.addr) {
-                    st->kd_d5c_downloaded_always_dnload_idle++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED COMPLETE] seed=%u step=%d pre=%u active=%d ok=%d\n",
-                           seed, step, pre.bState, (int)is_active_op, (int)ok);
+                           seed, step, pre.bState, operation != 0, (int)ok);
                 }
             } else {
                 vk_usbd_dfu.fini(&d.dev, &d.ifs);
@@ -918,10 +872,6 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
                 oracle_reset_keep_inflight(&o);
                 if (state_fields_equal(&d.dfu, &o)) {
                     st->exact_matches++;
-                } else if (pre.bStatus != DFU_OK
-                           && d.dfu.status.bState == DFU_dfuIDLE && d.dfu.status.bStatus == pre.bStatus
-                           && d.dfu.block_idx == 0 && d.dfu.addr == 0) {
-                    st->kd_d1_init_keep_status++;
                 } else {
                     st->div_uncategorized++;
                     printf("[UNCATEGORIZED RESET] seed=%u step=%d pre_status=%u\n",
@@ -935,13 +885,13 @@ static void run_random_diff(diff_stats_t *st, bool mut_getstatus_field)
 
 int main(int argc, char **argv)
 {
-    bool strict_contract = false;
     bool mut_getstatus_field = false;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--strict-contract") == 0) {
-            strict_contract = true;
-        } else if (strcmp(argv[i], "--mut-getstatus-field") == 0) {
+        if (strcmp(argv[i], "--mut-getstatus-field") == 0) {
             mut_getstatus_field = true;
+        } else if (strcmp(argv[i], "--strict-contract") != 0) {
+            fprintf(stderr, "Unknown argument %s\n", argv[i]);
+            return 2;
         }
     }
 
@@ -949,50 +899,19 @@ int main(int argc, char **argv)
     test_directed_backend_outcomes();
     test_directed_manifestation();
     test_directed_op_generations();
+    test_directed_upload();
     test_mut_getstatus_single_field();
 
     diff_stats_t st;
     run_random_diff(&st, mut_getstatus_field);
-    uint64_t total_div = stats_total_divergences(&st);
-
     printf("[BACKEND STUB COUNTS] async_accept=%llu sync_ok=%llu reject=%llu\n",
            (unsigned long long)g_cb.async_accept_count,
            (unsigned long long)g_cb.sync_ok_count,
            (unsigned long long)g_cb.reject_count);
-    printf("[RANDOM DIFF] steps=%llu exact=%llu total_div=%llu uncategorized=%llu "
-           "D1_init=%llu D2_getstate=%llu D3_oversize=%llu D4_cnt=%llu "
-           "D5a_wire=%llu D5b_sync=%llu D5c_cb=%llu "
-           "D6a_stall=%llu D6b_guard=%llu D6c_upload=%llu "
-           "D7a_reject=%llu D7b_stale=%llu\n",
+    printf("[RANDOM DIFF] steps=%llu exact=%llu uncategorized=%llu\n",
            (unsigned long long)st.total_steps,
            (unsigned long long)st.exact_matches,
-           (unsigned long long)total_div,
-           (unsigned long long)st.div_uncategorized,
-           (unsigned long long)st.kd_d1_init_keep_status,
-           (unsigned long long)st.kd_d2_getstate_proc_fail,
-           (unsigned long long)st.kd_d3_dnload_oversize,
-           (unsigned long long)st.kd_d4_abort_clrstatus_keep_cnt,
-           (unsigned long long)st.kd_d5a_getstatus_stale_wire_manifest,
-           (unsigned long long)st.kd_d5b_getstatus_no_sync_transition,
-           (unsigned long long)st.kd_d5c_downloaded_always_dnload_idle,
-           (unsigned long long)st.kd_d6a_stall_no_error,
-           (unsigned long long)st.kd_d6b_missing_state_guard,
-           (unsigned long long)st.kd_d6c_upload_unimplemented,
-           (unsigned long long)st.kd_d7a_backend_reject_ignored,
-           (unsigned long long)st.kd_d7b_stale_or_idle_complete);
-
-    printf("[CURRENT-C-BEHAVIOR] %s (uncategorized=%llu)\n",
-           st.div_uncategorized == 0 ? "PASS" : "FAIL",
            (unsigned long long)st.div_uncategorized);
-    printf("[CONTRACT-CONFORMANCE] %s (divergences=%llu)\n",
-           total_div == 0 ? "PASS" : "FAIL",
-           (unsigned long long)total_div);
-
-    if (total_div != st.kd_d6c_upload_unimplemented + st.kd_d7b_stale_or_idle_complete) {
-        return 1;
-    }
-    if (strict_contract && total_div != 0) {
-        return 1;
-    }
-    return 0;
+    printf("[CONTRACT-CONFORMANCE] %s\n", st.div_uncategorized == 0 ? "PASS" : "FAIL");
+    return st.div_uncategorized != 0;
 }

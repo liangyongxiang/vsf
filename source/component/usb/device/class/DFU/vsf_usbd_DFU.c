@@ -32,6 +32,7 @@
 /*============================ MACROS ========================================*/
 
 #define VSF_USBD_DFU_CAN_DOWNLOAD          0x01
+#define VSF_USBD_DFU_CAN_UPLOAD            0x02
 #define VSF_USBD_DFU_MANIFEST_TOLERANT     0x04
 
 /*============================ MACROFIED FUNCTIONS ===========================*/
@@ -61,6 +62,9 @@ static void __vk_usbd_dfu_reset_transfer(vk_usbd_dfu_t *dfu)
     dfu->cur_size = 0;
     dfu->block_idx = 0;
     dfu->addr = 0;
+    dfu->upload_block_idx = 0;
+    dfu->upload_size = 0;
+    dfu->upload_addr = 0;
 }
 
 VSF_CAL_WEAK(vsf_usbd_dfu_download)
@@ -69,12 +73,8 @@ vsf_err_t vsf_usbd_dfu_download(vk_usbd_dfu_t *dfu, uint32_t addr, uint8_t *buff
     return VSF_ERR_NOT_SUPPORT;
 }
 
-void vk_usbd_dfu_downloaded(vk_usbd_dfu_t *dfu, vsf_err_t result)
+static void __vk_usbd_dfu_complete_download(vk_usbd_dfu_t *dfu, vsf_err_t result)
 {
-    if (!dfu->download_pending) {
-        return;
-    }
-
     bool is_data = dfu->cur_size != 0;
     dfu->download_pending = false;
     if (result != VSF_ERR_NONE) {
@@ -99,22 +99,48 @@ void vk_usbd_dfu_downloaded(vk_usbd_dfu_t *dfu, vsf_err_t result)
     dfu->cur_size = 0;
 }
 
+void vk_usbd_dfu_downloaded(vk_usbd_dfu_t *dfu, vsf_err_t result)
+{
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
+    if (dfu->download_buffer_owned) {
+        dfu->download_buffer_owned = false;
+        if (dfu->download_pending) {
+            __vk_usbd_dfu_complete_download(dfu, result);
+        }
+    }
+    vsf_set_interrupt(interrupt_state);
+}
+
+void vk_usbd_dfu_download_completed(vk_usbd_dfu_t *dfu, uint64_t operation, vsf_err_t result)
+{
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
+    if (dfu->download_pending && !dfu->download_buffer_owned
+            && operation != 0 && operation == dfu->download_operation) {
+        __vk_usbd_dfu_complete_download(dfu, result);
+    }
+    vsf_set_interrupt(interrupt_state);
+}
+
 static vsf_err_t __vk_usbd_dfu_init(vk_usbd_dev_t *dev, vk_usbd_ifs_t *ifs)
 {
     vk_usbd_dfu_t *dfu = ifs->class_param;
 
     dfu->ifs = ifs;
     dfu->dev = dev;
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
     __vk_usbd_dfu_reset_transfer(dfu);
     memset(&dfu->status, 0, sizeof(dfu->status));
     dfu->status.bState = DFU_dfuIDLE;
+    vsf_set_interrupt(interrupt_state);
     return VSF_ERR_NONE;
 }
 
 static vsf_err_t __vk_usbd_dfu_fini(vk_usbd_dev_t *dev, vk_usbd_ifs_t *ifs)
 {
     vk_usbd_dfu_t *dfu = ifs->class_param;
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
     __vk_usbd_dfu_reset_transfer(dfu);
+    vsf_set_interrupt(interrupt_state);
     return VSF_ERR_NONE;
 }
 
@@ -126,23 +152,49 @@ static vsf_err_t __vk_usbd_dfu_request_prepare(vk_usbd_dev_t *dev, vk_usbd_ifs_t
     if ((request->bRequestType & (USB_TYPE_MASK | USB_RECIP_MASK)) != (USB_TYPE_CLASS | USB_RECIP_INTERFACE)) {
         return VSF_ERR_FAIL;
     }
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
     uint8_t state = dfu->status.bState;
+    bool buffer_free = !dfu->download_buffer_owned;
     bool out = (request->bRequestType & USB_DIR_MASK) == USB_DIR_OUT;
     bool in = !out;
     vsf_err_t result = VSF_ERR_FAIL;
+    uint8_t failure_status = DFU_errSTALLEDPKT;
     ctrl_handler->trans.buffer = NULL;
     ctrl_handler->trans.size = 0;
 
     switch (request->bRequest) {
     case USB_DFUREQ_DNLOAD:
-        if (out && (dfu->attribute & VSF_USBD_DFU_CAN_DOWNLOAD)
+        if (out && buffer_free && (dfu->attribute & VSF_USBD_DFU_CAN_DOWNLOAD)
                 && request->wValue == dfu->block_idx && request->wLength <= dfu->transfer_size
                 && (state == DFU_dfuDNLOAD_IDLE
                     || (state == DFU_dfuIDLE && request->wLength != 0))
-                && dfu->transfer_buffer != NULL) {
+                && dfu->transfer_buffer != NULL
+                && (dfu->download == NULL || dfu->download_operation < UINT64_MAX)) {
             ctrl_handler->trans.buffer = dfu->transfer_buffer;
             ctrl_handler->trans.size = request->wLength;
             result = VSF_ERR_NONE;
+        }
+        break;
+    case USB_DFUREQ_UPLOAD:
+        if (in && buffer_free && (dfu->attribute & VSF_USBD_DFU_CAN_UPLOAD)
+                && (state == DFU_dfuIDLE || state == DFU_dfuUPLOAD_IDLE)
+                && request->wValue == dfu->upload_block_idx && request->wLength > 0
+                && request->wLength <= dfu->transfer_size && dfu->transfer_buffer != NULL
+                && dfu->upload != NULL) {
+            uint16_t size = 0;
+            vsf_set_interrupt(interrupt_state);
+            vsf_err_t upload_result = dfu->upload(dfu, dfu->upload_addr, dfu->transfer_buffer,
+                                                 request->wLength, &size);
+            interrupt_state = vsf_disable_interrupt();
+            if (upload_result == VSF_ERR_NONE && size <= request->wLength
+                    && (size < request->wLength || dfu->upload_block_idx < UINT16_MAX)) {
+                dfu->upload_size = size;
+                ctrl_handler->trans.buffer = dfu->transfer_buffer;
+                ctrl_handler->trans.size = size;
+                result = VSF_ERR_NONE;
+            } else {
+                failure_status = DFU_errFILE;
+            }
         }
         break;
     case USB_DFUREQ_GETSTATUS:
@@ -192,8 +244,12 @@ static vsf_err_t __vk_usbd_dfu_request_prepare(vk_usbd_dev_t *dev, vk_usbd_ifs_t
         dfu->download_pending = false;
         dfu->cur_size = 0;
         dfu->status.bState = DFU_dfuERROR;
-        dfu->status.bStatus = DFU_errSTALLEDPKT;
+        dfu->upload_block_idx = 0;
+        dfu->upload_size = 0;
+        dfu->upload_addr = 0;
+        dfu->status.bStatus = failure_status;
     }
+    vsf_set_interrupt(interrupt_state);
     return result;
 }
 
@@ -206,17 +262,43 @@ static vsf_err_t __vk_usbd_dfu_request_process(vk_usbd_dev_t *dev, vk_usbd_ifs_t
         return VSF_ERR_FAIL;
     }
 
+    vsf_gint_state_t interrupt_state = vsf_disable_interrupt();
     switch (request->bRequest) {
     case USB_DFUREQ_DNLOAD: {
-        dfu->cur_size = request->wLength;
+        uint16_t size = request->wLength;
+        uint32_t addr = dfu->addr;
+        dfu->cur_size = size;
         dfu->download_pending = true;
-        dfu->status.bState = dfu->cur_size != 0 ? DFU_dfuDNLOAD_SYNC : DFU_dfuMANIFEST_SYNC;
-        vsf_err_t result = vsf_usbd_dfu_download(dfu, dfu->addr, dfu->transfer_buffer, dfu->cur_size);
-        if (result != VSF_ERR_NONE) {
-            vk_usbd_dfu_downloaded(dfu, result);
+        dfu->status.bState = size != 0 ? DFU_dfuDNLOAD_SYNC : DFU_dfuMANIFEST_SYNC;
+        if (dfu->download != NULL) {
+            uint64_t operation = ++dfu->download_operation;
+            vsf_set_interrupt(interrupt_state);
+            vsf_err_t result = dfu->download(dfu, operation, addr, dfu->transfer_buffer, size);
+            if (result != VSF_ERR_NONE) {
+                vk_usbd_dfu_download_completed(dfu, operation, result);
+            }
+        } else {
+            dfu->download_buffer_owned = true;
+            vsf_set_interrupt(interrupt_state);
+            vsf_err_t result = vsf_usbd_dfu_download(dfu, addr, dfu->transfer_buffer, size);
+            if (result != VSF_ERR_NONE) {
+                vk_usbd_dfu_downloaded(dfu, result);
+            }
         }
-        break;
+        return VSF_ERR_NONE;
     }
+    case USB_DFUREQ_UPLOAD:
+        if (dfu->upload_size == request->wLength) {
+            dfu->upload_addr += dfu->upload_size;
+            dfu->upload_block_idx++;
+            dfu->status.bState = DFU_dfuUPLOAD_IDLE;
+        } else {
+            dfu->upload_addr = 0;
+            dfu->upload_block_idx = 0;
+            dfu->status.bState = DFU_dfuIDLE;
+        }
+        dfu->upload_size = 0;
+        break;
     case USB_DFUREQ_GETSTATUS:
         switch (dfu->status_reply.bState) {
         case DFU_dfuDNBUSY:
@@ -246,9 +328,11 @@ static vsf_err_t __vk_usbd_dfu_request_process(vk_usbd_dev_t *dev, vk_usbd_ifs_t
         dfu->status.bState = DFU_dfuIDLE;
         break;
     default:
+        vsf_set_interrupt(interrupt_state);
         return VSF_ERR_FAIL;
     }
 
+    vsf_set_interrupt(interrupt_state);
     return VSF_ERR_NONE;
 }
 

@@ -457,5 +457,4 @@ bool vsf_arch_low_level_init(void)
     }
     return true;
 }
-
 /* EOF */

@@ -48,7 +48,7 @@ void vsf_wdt_fini(vsf_wdt_t *wdt_ptr)
 {
     VSF_HAL_ASSERT(wdt_ptr != NULL);
     VSF_HAL_ASSERT(wdt_ptr->op != NULL);
-    VSF_HAL_ASSERT(wdt_ptr->op->init != NULL);
+    VSF_HAL_ASSERT(wdt_ptr->op->fini != NULL);
 
     wdt_ptr->op->fini(wdt_ptr);
 }
@@ -77,6 +77,10 @@ fsm_rt_t vsf_wdt_disable(vsf_wdt_t *wdt_ptr)
     VSF_HAL_ASSERT(wdt_ptr != NULL);
     VSF_HAL_ASSERT(wdt_ptr->op != NULL);
     VSF_HAL_ASSERT(wdt_ptr->op->disable != NULL);
+
+    if ((wdt_ptr->op->capability != NULL) && !wdt_ptr->op->capability(wdt_ptr).support_disable) {
+        return fsm_rt_err;
+    }
 
     return wdt_ptr->op->disable(wdt_ptr);
 }

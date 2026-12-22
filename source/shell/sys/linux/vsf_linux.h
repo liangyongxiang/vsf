@@ -246,6 +246,9 @@ typedef struct vsf_linux_timer_t {
     int overrun;
     vsf_callback_timer_t timer;
     vsf_systimer_tick_t start;
+#ifdef VSF_LINUX_CFG_RTC
+    clockid_t clockid;      // kept for TIMER_ABSTIME conversion (glibc time)
+#endif
 } vsf_linux_timer_t;
 #endif
 
@@ -379,6 +382,7 @@ vsf_class(vsf_linux_process_t) {
 #if VSF_LINUX_USE_APPLET == ENABLED
 typedef struct vsf_linux_fundmental_vplt_t {
     vsf_vplt_info_t info;
+    VSF_APPLET_VPLT_ENTRY_MOD_DEF(libfundmental);
 
 #if VSF_LINUX_CFG_PLS_NUM > 0
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(vsf_linux_dynlib_ctx_get);

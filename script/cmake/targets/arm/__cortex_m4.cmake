@@ -5,6 +5,10 @@ endif()
 set(VSF_ARCH_SERIES         arm)
 set(VSF_ARCH_NAME           cortex-m4)
 
+if(NOT DEFINED VSF_ARMLINK_CPU)
+    set(VSF_ARMLINK_CPU Cortex-M4)
+endif()
+
 list(APPEND VSF_TARGET_INCLUDE_DIRECTORIES
     ${ARM_CMSIS_PATH}/CMSIS/Core/Include
     ${ARM_CMSIS_PATH}/CMSIS/DSP/Include
@@ -15,15 +19,19 @@ vsf_add_compile_definitions(
     __CPU_ARM__
 )
 
-set(CMAKE_C_FLAGS 
-    "-mcpu=cortex-m4 -mthumb ${CMAKE_C_FLAGS}"
-    CACHE INTERNAL "C compiler common flags"
-)
-set(CMAKE_CXX_FLAGS 
-    "-mcpu=cortex-m4 -mthumb ${CMAKE_CXX_FLAGS}"
-    CACHE INTERNAL "C++ compiler common flags"
-)
-set(CMAKE_ASM_FLAGS
-    "-mcpu=cortex-m4 -mthumb ${CMAKE_ASM_FLAGS}"
-    CACHE INTERNAL "asm compiler common flags"
-)
+if(CMAKE_C_COMPILER_ID STREQUAL "ARMClang")
+    target_compile_options(${VSF_LIB_NAME} INTERFACE -mcpu=cortex-m4 -mthumb)
+elseif(CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND NOT MSVC)
+    set(CMAKE_C_FLAGS
+        "-mcpu=cortex-m4 -mthumb ${CMAKE_C_FLAGS}"
+        CACHE INTERNAL "C compiler common flags"
+    )
+    set(CMAKE_CXX_FLAGS
+        "-mcpu=cortex-m4 -mthumb ${CMAKE_CXX_FLAGS}"
+        CACHE INTERNAL "C++ compiler common flags"
+    )
+    set(CMAKE_ASM_FLAGS
+        "-mcpu=cortex-m4 -mthumb ${CMAKE_ASM_FLAGS}"
+        CACHE INTERNAL "asm compiler common flags"
+    )
+endif()

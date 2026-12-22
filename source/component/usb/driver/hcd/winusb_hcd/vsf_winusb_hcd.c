@@ -30,6 +30,7 @@
 
 #include <Windows.h>
 #include <SetupAPI.h>
+#include <cfgmgr32.h>
 #include <winusb.h>
 #include <dbt.h>
 #include <initguid.h>
@@ -256,6 +257,7 @@ static void __vk_winusb_print_last_error(char *header)
 
 static HANDLE __vk_winusb_open_device(uint_fast16_t vid, uint_fast16_t pid)
 {
+    const vk_winusb_hcd_param_t *param = __vk_winusb_hcd.hcd->param;
     HANDLE hDev = INVALID_HANDLE_VALUE;
     HDEVINFO hDeviceInfo = SetupDiGetClassDevsA(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
     if (INVALID_HANDLE_VALUE == hDeviceInfo) {
@@ -318,6 +320,14 @@ static HANDLE __vk_winusb_open_device(uint_fast16_t vid, uint_fast16_t pid)
         if (NULL != strstr(pInterfaceDetailData->DevicePath, str_tmp)) {
             sprintf(str_tmp, "pid_%04x", pid);
             if ((0 == pid) || (NULL != strstr(pInterfaceDetailData->DevicePath, str_tmp))) {
+                if (param->match_device != NULL) {
+                    char instance_id[MAX_DEVICE_ID_LEN];
+                    if (!SetupDiGetDeviceInstanceIdA(hDeviceInfo, &DeviceInfoData,
+                            instance_id, sizeof(instance_id), NULL)
+                    ||  !param->match_device(vid, pid, instance_id)) {
+                        continue;
+                    }
+                }
                 vsf_trace_debug("Device path: %s" VSF_TRACE_CFG_LINEEND, pInterfaceDetailData->DevicePath);
                 hDev = CreateFileA(pInterfaceDetailData->DevicePath, GENERIC_READ | GENERIC_WRITE,
                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -429,7 +439,7 @@ static void __vk_winusb_hcd_dev_detect_thread(void *arg)
     WNDCLASS wc = {
         .hInstance = (HINSTANCE)GetModuleHandle(NULL),
         .lpfnWndProc = (WNDPROC)__WindowProc,
-        .lpszClassName = L"vsf_winusb_hcd",
+        .lpszClassName = TEXT("vsf_winusb_hcd"),
     };
     if (!RegisterClass(&wc)) {
         VSF_USB_ASSERT(false);
@@ -594,6 +604,17 @@ static int __vk_winusb_hcd_submit_urb_do(vk_usbh_hcd_urb_t *urb)
             VSF_USB_ASSERT((ifs_idx >= 0) && (winusb_dev->hUsbIfs[ifs_idx] != NULL));
             WINUSB_INTERFACE_HANDLE handle = winusb_dev->hUsbIfs[ifs_idx];
 
+            if ((pipe.type == USB_ENDPOINT_XFER_BULK) || (pipe.type == USB_ENDPOINT_XFER_INT)) {
+                // PIPE_TRANSFER_TIMEOUT is per-pipe state, so set it on every
+                // bulk/interrupt URB submission to honor the URB's timeout value.
+                // timeout == 0 means infinite wait in WinUSB.
+                // Note: PIPE_TRANSFER_TIMEOUT does not apply to isochronous pipes.
+                ULONG timeout_ms = urb->timeout;
+                WinUsb_SetPipePolicy(handle,
+                        pipe.endpoint | (pipe.dir_in1out0 ? 0x80 : 0x00),
+                        PIPE_TRANSFER_TIMEOUT, sizeof(timeout_ms), &timeout_ms);
+            }
+
             if (!__vk_winusb_hcd_sumbit_urb_epnz(urb, handle, &real_size)) {
                 return -GetLastError();
             }
@@ -635,8 +656,17 @@ static void __vk_winusb_hcd_dev_thread(void *arg)
             winusb_dev->evt_mask.is_detached = false;
         }
         if (winusb_dev->evt_mask.is_resetting) {
-            // TODO: reset hUsbIfs[0]
-//            WinUsb_Reset(winusb_dev->hUsbIfs[0]);
+            /* Reset every open pipe on the host side to give subsequent
+             * control/bulk transfers a clean start. */
+            for (int i = 0; (i < dimof(winusb_dev->hUsbIfs)) &&
+                            (winusb_dev->hUsbIfs[i] != NULL); i++) {
+                WINUSB_INTERFACE_HANDLE handle = winusb_dev->hUsbIfs[i];
+                for (int ep = 0; ep < dimof(winusb_dev->ep); ep++) {
+                    if (winusb_dev->ep[ep].ep2ifs == i) {
+                        WinUsb_ResetPipe(handle, winusb_dev->ep[ep].pipe_info.PipeId);
+                    }
+                }
+            }
             winusb_dev->evt_mask.is_resetting = false;
         }
     }
@@ -722,6 +752,17 @@ static void __vk_winusb_hcd_init_thread(void *arg)
                             }
                             winusb_dev->ifs_num++;
                             __vk_winusb_hcd_assign_endpoints(winusb_dev, i + 1, 0);
+                        }
+                        /* Reset every opened pipe so that a previously aborted
+                         * session (e.g. the process was killed) does not leave
+                         * the host-side endpoint in a state that blocks the
+                         * next run. */
+                        for (uint_fast8_t i = 0; i < dimof(winusb_dev->ep); i++) {
+                            int8_t ifs_idx = winusb_dev->ep[i].ep2ifs;
+                            if ((ifs_idx >= 0) && (winusb_dev->hUsbIfs[ifs_idx] != NULL)) {
+                                WinUsb_ResetPipe(winusb_dev->hUsbIfs[ifs_idx],
+                                        winusb_dev->ep[i].pipe_info.PipeId);
+                            }
                         }
                         __vk_winusb_hcd_on_arrived(winusb_dev);
                     } else {

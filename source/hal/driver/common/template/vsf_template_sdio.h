@@ -504,7 +504,7 @@ extern "C" {
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_sdio_capability_t, sdio, capability,           VSF_MCONNECT(__prefix_name, _t) *sdio_ptr)                                  \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,             sdio, set_clock,            VSF_MCONNECT(__prefix_name, _t) *sdio_ptr, uint32_t clock_hz, bool is_ddr)  \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,             sdio, set_bus_width,        VSF_MCONNECT(__prefix_name, _t) *sdio_ptr, uint8_t bus_width)               \
-    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,             sdio, host_request,         VSF_MCONNECT(__prefix_name, _t) *sdio_ptr, vsf_sdio_req_t *req) \
+    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,             sdio, host_request,         VSF_MCONNECT(__prefix_name, _t) *sdio_ptr, vsf_sdio_req_t *req_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,             sdio, ctrl,                 VSF_MCONNECT(__prefix_name, _t) *sdio_ptr, vsf_sdio_ctrl_t ctrl, void* param)
 
 /*============================ TYPES =========================================*/
@@ -609,7 +609,7 @@ typedef union vsf_sdio_csd_t {
         uint32_t TAAC               : 8;        //  112
 
         // different part from mmc
-        uint32_t                    : 2;        //  120
+        uint32_t                    : 6;        //  120
 
         uint32_t CSD_STRUCTURE      : 2;        //  126
     } VSF_CAL_PACKED sd_v2;
@@ -794,10 +794,25 @@ typedef struct vsf_sdio_capability_t {
         SDIO_CAP_BUS_WIDTH_8        = (0x1ul <<  2),
     } bus_width;
     uint32_t max_freq_hz;
-    // data alignment(address and size) in bytes
-    uint16_t data_ptr_alignment;    // alignment of data pointer
-    uint16_t data_size_alignment;   // alignment of data size
+    // DMA data alignment(address and size) shared by RX and TX, in bytes
+    uint16_t data_ptr_alignment;
+    uint16_t data_size_alignment;
     bool support_ddr;
+    // Extra cache-maintenance alignment for direct buffer address and size,
+    // in bytes; 0 = no extra requirement beyond data_*_alignment above.
+    // read_cache_alignment applies to device-to-memory (RX) buffers, where the
+    // driver typically invalidates cache after DMA. write_cache_alignment
+    // applies to memory-to-device (TX) buffers, where the driver typically
+    // writes back cache before DMA.
+    // Set each field from the actual requirement of that cache operation, not
+    // simply from the cache-line size: use the line size only if whole-line
+    // address/size alignment is required, or 0 if unaligned maintenance is safe.
+    // The effective address/size alignment is the maximum of the corresponding
+    // data_*_alignment and read/write_cache_alignment.
+    uint16_t read_cache_alignment;
+    uint16_t write_cache_alignment;
+    // maximum byte count of one data request; 0 = no limit
+    uint32_t max_data_size;
 } vsf_sdio_capability_t;
 #endif
 
@@ -1100,16 +1115,34 @@ extern vsf_err_t vsf_sdio_set_bus_width(vsf_sdio_t *sdio_ptr, uint8_t bus_width)
  \~english
  @brief Start a new request for sdio instance.
  @param[in] sdio_ptr: a pointer to structure @ref vsf_sdio_t
- @param[in] req: pointer to structure @ref vsf_sdio_req_t
- @return vsf_err_t: VSF_ERR_NONE if sdio was successfully, or a negative error code
+ @param[in] req_ptr: pointer to structure @ref vsf_sdio_req_t. For a data transfer, req_ptr->buffer
+            points to the data buffer (source for write, destination filled asynchronously
+            by the driver for read).
+ @return vsf_err_t: VSF_ERR_NONE if the request was successfully started, or a negative error code
+
+ @note This is an asynchronous API. It only starts the request and returns immediately;
+       a VSF_ERR_NONE return means the request was accepted, NOT that the command/data
+       transfer has completed.
+ @note Completion is signaled through the ISR callback registered in cfg.isr (see
+       vsf_sdio_init): SDIO_IRQ_MASK_HOST_RESP_DONE when the command response is received
+       and SDIO_IRQ_MASK_HOST_DATA_DONE when the data transfer finishes.
+ @note req_ptr->buffer, if any, must remain valid until completion is signaled;
+       for a read, its content is undefined before completion.
 
  \~chinese
  @brief 启动 sdio 请求
- @param[in] sdio_ptr: a pointer to structure @ref vsf_sdio_t
- @param[in] req: sdio 请求结构指针
- @return vsf_err_t: 如果 sdio 主机传输开始返回 VSF_ERR_NONE，否则返回负数
+ @param[in] sdio_ptr: 指向结构体 @ref vsf_sdio_t 的指针
+ @param[in] req_ptr: sdio 请求结构指针，参考 @ref vsf_sdio_req_t。对于数据传输，req_ptr->buffer 指向数据
+            缓冲区（写时作为源数据，读时由驱动异步填充）。
+ @return vsf_err_t: 如果请求成功启动返回 VSF_ERR_NONE，否则返回负数
+
+ @note 这是一个异步 API。它仅启动请求后立即返回；返回 VSF_ERR_NONE 只表示请求已被接受，
+       并不代表命令/数据传输已经完成。
+ @note 完成通过在 cfg.isr 中注册的回调（参见 vsf_sdio_init）通知：收到命令响应时为
+       SDIO_IRQ_MASK_HOST_RESP_DONE，数据传输结束时为 SDIO_IRQ_MASK_HOST_DATA_DONE。
+ @note req_ptr->buffer（若有）在完成通知之前必须保持有效；读操作时其内容在完成前是未定义的。
  */
-extern vsf_err_t vsf_sdio_host_request(vsf_sdio_t *sdio_ptr, vsf_sdio_req_t *req);
+extern vsf_err_t vsf_sdio_host_request(vsf_sdio_t *sdio_ptr, vsf_sdio_req_t *req_ptr);
 
 /**
  \~english

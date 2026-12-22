@@ -139,19 +139,25 @@ size_t strftime(char *str, size_t maxsize, const char *format, const struct tm *
     static const char *__day_name[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     static const char *__mon_name[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
 
-    VSF_LINUX_ASSERT((str != NULL) && (format != NULL) && (tm != NULL) && (maxsize > 0));
+    VSF_LINUX_ASSERT((format != NULL) && (tm != NULL));
+    if (maxsize == 0) {
+        return 0;
+    }
+    VSF_LINUX_ASSERT(str != NULL);
     VSF_LINUX_ASSERT(tm->tm_wday >= 0 && tm->tm_wday < 7);
     VSF_LINUX_ASSERT(tm->tm_mon >= 0 && tm->tm_mon < 12);
-    char *str_end = str + maxsize - 1, *str_cur = str;
+    size_t pos = 0, maxlen = maxsize - 1;
     char *curfmt, *subfmt, ch, *substr;
+    char pad;
     ssize_t curlen;
-    int value, valuelen;
+    int value, valuelen, digit;
 
     while ((ch = *format++) != '\0') {
         if (ch == '%') {
             curfmt = subfmt = substr = NULL;
             curlen = -1;
             valuelen = 2;
+            pad = '\0';
             ch = *format++;
             switch (ch) {
             case '%':
@@ -174,8 +180,14 @@ size_t strftime(char *str, size_t maxsize, const char *format, const struct tm *
                 subfmt = "%a %b %e %H:%M:%S %Y";
                 break;
             case 'd':
+                value = tm->tm_mday;
+                break;
             case 'e':
                 value = tm->tm_mday;
+                if (value < 10) {
+                    pad = ' ';
+                    valuelen = 1;
+                }
                 break;
             case 'H':
                 value = tm->tm_hour;
@@ -232,45 +244,57 @@ size_t strftime(char *str, size_t maxsize, const char *format, const struct tm *
                 break;
             default:
                 vsf_trace_error("invalid fmt %c in strftime" VSF_TRACE_CFG_LINEEND, ch);
-                return 0;
+                goto fail;
             }
             if (substr != NULL) {
-                int substr_size = strlen(substr), buf_size = str_end - str_cur;
-                int size = vsf_min(substr_size, buf_size);
-                memcpy(str_cur, substr, size);
-                str_cur += size;
-                if (str_cur >= str_end) {
-                    break;
+                size_t substr_size = strlen(substr);
+                if (substr_size > maxlen - pos) {
+                    goto fail;
                 }
+                memcpy(str + pos, substr, substr_size);
+                pos += substr_size;
             } else if (subfmt != NULL) {
-                curlen = strftime(str_cur, str_end - str_cur, subfmt, tm);
+                curlen = strftime(str + pos, maxsize - pos, subfmt, tm);
                 if (!curlen) {
-                    break;
+                    goto fail;
                 }
-                str_cur += curlen;
+                pos += curlen;
             } else if (curfmt != NULL) {
-                while (((ch = *curfmt++) != '\0') && (curlen < 0 || (curlen-- > 0))) {
-                    *str_cur++ = ch;
+                size_t curfmt_size = curlen < 0 ? strlen(curfmt) : (size_t)curlen;
+                if (curfmt_size > maxlen - pos) {
+                    goto fail;
                 }
-            } else if (str_cur + valuelen >= str_end) {
-                break;
+                memcpy(str + pos, curfmt, curfmt_size);
+                pos += curfmt_size;
             } else {
-                int pos = -1, digit;
-                str_cur += valuelen;
+                size_t size = (size_t)valuelen + (pad != '\0');
+                if (size > maxlen - pos) {
+                    goto fail;
+                }
+                if (pad != '\0') {
+                    str[pos++] = pad;
+                }
+                char *num_cur = str + pos + valuelen;
+                pos += valuelen;
                 while (valuelen-- > 0) {
                     digit = value % 10;
                     value = value / 10;
-                    str_cur[pos--] = '0' + digit;
+                    *--num_cur = '0' + digit;
                 }
             }
-        } else if (str_cur >= str_end) {
-            break;
         } else {
-            *str_cur++ = ch;
+            if (pos >= maxlen) {
+                goto fail;
+            }
+            str[pos++] = ch;
         }
     }
-    *str_cur = '\0';
-    return str_cur - str;
+    str[pos] = '\0';
+    return pos;
+
+fail:
+    str[pos] = '\0';
+    return 0;
 }
 
 char * strptime(const char *str, const char *format, struct tm *tm)
@@ -287,8 +311,8 @@ static char * __asctime_r(const struct tm *tm, char *buf, size_t buflen)
 {
     VSF_LINUX_ASSERT(tm->tm_wday >= 0 && tm->tm_wday < 7);
     VSF_LINUX_ASSERT(tm->tm_mon >= 0 && tm->tm_mon < 12);
-    int n = strftime(buf, buflen, "%c", tm);
-    return n < 0 ? NULL : buf;
+    size_t n = strftime(buf, buflen, "%a %b %e %H:%M:%S %Y\n", tm);
+    return n == 25 ? buf : NULL;
 }
 
 char * asctime_r(const struct tm *tm, char *buf)
@@ -315,14 +339,14 @@ char * ctime_r(const time_t *t, char *buf)
 
 struct tm * gmtime_r(const time_t *timep, struct tm *result)
 {
-    static const uint16_t __lyday_month[13] = {-1, 30, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365};
-    static const uint16_t __yday_month[13] = {-1, 30, 58, 89, 119, 150, 180, 211, 242, 272, 303, 333, 364};
+    static const int16_t __lyday_month[13] = {-1, 30, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365};
+    static const int16_t __yday_month[13] = {-1, 30, 58, 89, 119, 150, 180, 211, 242, 272, 303, 333, 364};
     VSF_LINUX_ASSERT((timep != NULL) && (result != NULL));
     memset(result, 0, sizeof(struct tm));
 
     time_t caltime = *timep;
     bool is_leap_year = false;
-    const uint16_t *yday_month;
+    const int16_t *yday_month;
 
 #define SECONDS_PER_DAY             (24 * 60 * 60)
 #define SECONDS_PER_YEAR            (365 * SECONDS_PER_DAY)
@@ -412,7 +436,17 @@ int clock_getres(clockid_t clockid, struct timespec *res)
 int clock_gettime(clockid_t clockid, struct timespec *tp)
 {
     switch (clockid) {
-    case CLOCK_REALTIME:
+#ifdef VSF_LINUX_CFG_RTC
+    case CLOCK_REALTIME: {
+            vsf_rtc_time_t sec, ms;
+            if (vsf_rtc_get_time(&VSF_LINUX_CFG_RTC, &sec, &ms) != VSF_ERR_NONE) {
+                return -1;
+            }
+            tp->tv_sec = (time_t)sec;
+            tp->tv_nsec = (long)ms * 1000000L;
+        }
+        return 0;
+#endif
     case CLOCK_MONOTONIC: {
             vsf_systimer_tick_t us = vsf_systimer_get_us();
             time_t sec = us / 1000000;
@@ -428,13 +462,51 @@ int clock_gettime(clockid_t clockid, struct timespec *tp)
 
 int clock_settime(clockid_t clockid, const struct timespec *ts)
 {
+#ifdef VSF_LINUX_CFG_RTC
+    if (clockid != CLOCK_REALTIME) {
+        return -1;
+    }
+    return vsf_rtc_set_time(&VSF_LINUX_CFG_RTC, ts->tv_sec,
+            (vsf_rtc_time_t)(ts->tv_nsec / 1000000));
+#else
     VSF_LINUX_ASSERT(false);
     return -1;
+#endif
 }
 
 int clock_nanosleep(clockid_t clockid, int flags, const struct timespec *request,
                     struct timespec *remain)
 {
+#ifdef VSF_LINUX_CFG_RTC
+    struct timespec rel_req;
+    if (flags & TIMER_ABSTIME) {
+        // TIMER_ABSTIME: request is an absolute deadline on this clock.
+        // Convert to a relative duration against the clock's current time
+        // and sleep it on the systimer. Mid-sleep clock_settime jumps are
+        // not re-evaluated (documented approximation); a passed deadline
+        // returns immediately.
+        struct timespec now;
+        if (clock_gettime(clockid, &now) != 0) {
+            return -1;
+        }
+        rel_req = *request;
+        rel_req.tv_sec -= now.tv_sec;
+        rel_req.tv_nsec -= now.tv_nsec;
+        if (rel_req.tv_nsec < 0) {
+            rel_req.tv_sec--;
+            rel_req.tv_nsec += 1000 * 1000 * 1000;
+        }
+        if (    (rel_req.tv_sec < 0)
+            ||  (    (rel_req.tv_sec == 0)
+                 &&  (rel_req.tv_nsec <= 0))) {
+            return 0;           // deadline already passed
+        }
+        request = &rel_req;
+    }
+#else
+    (void) clockid;
+    (void) flags;
+#endif
     return nanosleep(request, remain);
 }
 
@@ -573,6 +645,9 @@ int timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid)
     }
 
     linux_timer->overrun = 0;
+#ifdef VSF_LINUX_CFG_RTC
+    linux_timer->clockid = clockid;
+#endif
     if (NULL == sevp) {
         linux_timer->evt.sigev_notify = SIGEV_SIGNAL;
         linux_timer->evt.sigev_signo = SIGALRM;
@@ -590,6 +665,30 @@ int timer_settime(timer_t timerid, int flags, const struct itimerspec *new_value
         struct itimerspec *old_value)
 {
     vsf_linux_timer_t *linux_timer = timerid;
+    struct itimerspec rel_value;
+#ifdef VSF_LINUX_CFG_RTC
+    if (flags & TIMER_ABSTIME) {
+        // absolute it_value on the timer's clock -> relative remaining, then
+        // arm on the systimer (same conversion/approximation as
+        // clock_nanosleep); an already-passed deadline fires immediately
+        struct timespec now;
+        if (clock_gettime(linux_timer->clockid, &now) != 0) {
+            return -1;
+        }
+        rel_value = *new_value;
+        rel_value.it_value.tv_sec -= now.tv_sec;
+        rel_value.it_value.tv_nsec -= now.tv_nsec;
+        if (rel_value.it_value.tv_nsec < 0) {
+            rel_value.it_value.tv_sec--;
+            rel_value.it_value.tv_nsec += 1000 * 1000 * 1000;
+        }
+        if (rel_value.it_value.tv_sec < 0) {
+            rel_value.it_value.tv_sec = 0;
+            rel_value.it_value.tv_nsec = 0;
+        }
+        new_value = &rel_value;
+    }
+#endif
     if (old_value != NULL) {
         *old_value = linux_timer->value;
     }
@@ -686,6 +785,7 @@ int _Strftime(char *buf, size_t bufsize, const char *format, const struct tm *ti
 #if VSF_LINUX_APPLET_USE_LIBC_TIME == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_libc_time_vplt_t vsf_linux_libc_time_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_libc_time_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libc_time, vsf_linux_libc_time_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(clock),
     VSF_APPLET_VPLT_ENTRY_FUNC(clock_gettime),
@@ -703,6 +803,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_libc_time_vplt_t vsf_linux_libc_time_vplt = {
     VSF_APPLET_VPLT_ENTRY_FUNC(localtime),
     VSF_APPLET_VPLT_ENTRY_FUNC(localtime_r),
     VSF_APPLET_VPLT_ENTRY_FUNC(mktime),
+    VSF_APPLET_VPLT_ENTRY_FUNC(timegm),
     VSF_APPLET_VPLT_ENTRY_FUNC(strftime),
     VSF_APPLET_VPLT_ENTRY_FUNC(strptime),
     VSF_APPLET_VPLT_ENTRY_FUNC(nanosleep),

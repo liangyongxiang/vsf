@@ -658,5 +658,4 @@ void vsf_arch_reset(void)
     // dedicated arch should implement this
     VSF_ARCH_ASSERT(false);
 }
-
 /* EOF */

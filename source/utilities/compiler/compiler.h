@@ -20,9 +20,26 @@
 
 //! \brief CPU io
 
+#ifndef __VSF_COMPILER_STANDALONE__
 // extract arch info only to include different compiler header
 #define __VSF_HEADER_ONLY_SHOW_ARCH_INFO__
 #include "hal/arch/vsf_arch.h"
+#else
+#   if  !defined(__CPU_ARM__) && !defined(__CPU_MCS51__)                        \
+    &&  !defined(__CPU_X86__) && !defined(__CPU_X64__)                          \
+    &&  !defined(__CPU_WEBASSEMBLY__)                                           \
+    &&  !defined(__CPU_RV__) && !defined(__CPU_RISCV__)
+#       if defined(__arm__) || defined(__thumb__)
+#           define __CPU_ARM__
+#       elif defined(__x86_64__) || defined(_M_X64) || defined(__amd64__)
+#           define __CPU_X64__
+#       elif defined(__i386__) || defined(_M_IX86)
+#           define __CPU_X86__
+#       elif defined(__riscv)
+#           define __CPU_RV__
+#       endif
+#   endif
+#endif
 
 #if   defined(__CPU_ARM__)                                                      //!< ARM series
 #   include "./arm/arm_compiler.h"
@@ -49,6 +66,7 @@
 //  GCC, refer to: https://gcc.gnu.org/onlinedocs/gccint/Integer-library-routines.html
 typedef struct vsf_compiler_vplt_t {
     vsf_vplt_info_t info;
+    VSF_APPLET_VPLT_ENTRY_MOD_DEF(libcompiler);
 
     // Routines for integer arithmetic
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(__ashlsi3);

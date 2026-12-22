@@ -91,7 +91,7 @@ typedef enum vk_audio_data_type_t {
     VSF_AUDIO_DATA_TYPE_BE          = 1 << 2,
     VSF_AUDIO_DATA_TYPE_LE          = 0 << 2,
 #define VSF_AUDIO_DATA_TYPE_IS_BE(__VALUE)              ((__VALUE) & VSF_AUDIO_DATA_TYPE_BE)
-#define VSF_AUDIO_DATA_TYPE_IS_LE(__VALUE)              !VSF_AUDIO_DATA_TYPE_IS_LE(__VALUE)
+#define VSF_AUDIO_DATA_TYPE_IS_LE(__VALUE)              !VSF_AUDIO_DATA_TYPE_IS_BE(__VALUE)
 
 // __LEN: [1 .. 64]
 #define __VSF_AUDIO_DATA_TYPE_BITLEN(__LEN)             (((((__LEN) - 1) >> 1) & 0x1F) << 3)
@@ -210,6 +210,8 @@ extern void vsf_audio_playback_ticktock_stream_adapter_init(vsf_audio_ticktock_s
 extern void vsf_audio_capture_ticktock_stream_adapter_init(vsf_audio_ticktock_stream_adapter_t *adapter);
 #endif
 
+extern void vsf_audio_ticktock_stream_adapter_fini(vsf_audio_ticktock_stream_adapter_t *adapter);
+
 #ifdef __cplusplus
 }
 #endif
@@ -233,6 +235,10 @@ extern void vsf_audio_capture_ticktock_stream_adapter_init(vsf_audio_ticktock_st
 
 #   if VSF_AUDIO_USE_AIC1000A == ENABLED
 #       include "./driver/aic1000a/vsf_aic1000a.h"
+#   endif
+
+#   if VSF_AUDIO_USE_ES8389 == ENABLED
+#       include "./driver/es8389/vsf_es8389.h"
 #   endif
 #endif
 

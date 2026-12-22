@@ -201,7 +201,10 @@ void * ____realloc_ex(vsf_linux_process_t *process, void *p, size_t size,
         } else {
             new_buff = __malloc_ex(process, size);
             if (new_buff != NULL) {
-                size = vsf_min(size, node->size);
+                /* glibc semantics: preserve contents up to the old block's
+                 * usable size, not just the last requested size, so slack
+                 * written through malloc_usable_size survives the move. */
+                size = vsf_min(size, total_size);
                 memcpy(new_buff, p, size);
             }
             __free_ex(process, p);
@@ -231,8 +234,17 @@ size_t malloc_usable_size(void *p)
     }
 
 #if VSF_LINUX_SIMPLE_STDLIB_CFG_HEAP_MONITOR == ENABLED
-    return vsf_linux_process_heap_size(NULL, (uint8_t *)p - sizeof(vsf_liunx_heap_node_t))
-        - sizeof(vsf_liunx_heap_node_t);
+    /* glibc semantics: report the block's usable size (not just the last
+     * requested size); ____realloc_ex preserves this range on move. Route
+     * through the same heap the block lives in, mirroring ____realloc_ex's
+     * before_entry special case. */
+    vsf_liunx_heap_node_t *node = (vsf_liunx_heap_node_t *)p - 1;
+#   ifdef VSF_ARCH_ALLOC_BEFORE_ENTRY
+    if (node->before_entry) {
+        return vsf_heap_size((uint8_t *)node) - sizeof(vsf_liunx_heap_node_t);
+    }
+#   endif
+    return vsf_linux_process_heap_size(NULL, (uint8_t *)node) - sizeof(vsf_liunx_heap_node_t);
 #else
     return vsf_linux_process_heap_size(NULL, p);
 #endif
@@ -546,6 +558,7 @@ unsigned long long strtoull(const char *str, char **endptr, int base)
 
 double strtod(const char *str, char **endptr)
 {
+    const char *str_orig = str;
     double number = 0;
     int exponent;
     bool is_negative;
@@ -597,6 +610,9 @@ double strtod(const char *str, char **endptr)
         }
 
         exponent = (int)__strtonum(str, &str_tmp, 10, 308);
+        if (str_tmp != str) {
+            str = str_tmp;
+        }
         while (exponent) {
             if (exponent & 1) {
                 number *= ten_n;
@@ -606,8 +622,18 @@ double strtod(const char *str, char **endptr)
         }
     }
 
+    // POSIX: on success *endptr points one past the last consumed char;
+    // on no conversion *endptr = nptr. callers validate the parse through
+    // endptr, so leaving it unset makes every valid input look invalid
+    if (endptr != NULL) {
+        *endptr = (char *)str;
+    }
     return number;
 error:
+    // POSIX: no conversion -> *endptr = nptr
+    if (endptr != NULL) {
+        *endptr = (char *)str_orig;
+    }
     errno = ERANGE;
     return 0.0;
 }
@@ -1054,8 +1080,27 @@ static void __qsort(void *base, size_t nitems, size_t size, int (*compar)(const 
 }
 #endif
 
+static int __vsf_linux_rand(void)
+{
+    struct _reent *reent = __vsf_linux_getreent();
+    if (!reent->_rand_seeded) {
+        reent->_rand_state = 1;
+        reent->_rand_seeded = 1;
+    }
+    reent->_rand_state = reent->_rand_state * 1103515245u + 12345u;
+    return (int)((reent->_rand_state >> 16) & RAND_MAX);
+}
+
+static void __vsf_linux_srand(unsigned int seed)
+{
+    struct _reent *reent = __vsf_linux_getreent();
+    reent->_rand_state = seed;
+    reent->_rand_seeded = 1;
+}
+
 __VSF_VPLT_DECORATOR__ vsf_linux_libc_stdlib_vplt_t vsf_linux_libc_stdlib_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_libc_stdlib_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libc_stdlib, vsf_linux_libc_stdlib_vplt),
 
 #if     VSF_LINUX_SIMPLE_STDLIB_CFG_HEAP_MONITOR == ENABLED
     VSF_APPLET_VPLT_ENTRY_FUNC(____malloc_ex),
@@ -1117,8 +1162,8 @@ __VSF_VPLT_DECORATOR__ vsf_linux_libc_stdlib_vplt_t vsf_linux_libc_stdlib_vplt =
     VSF_APPLET_VPLT_ENTRY_FUNC(qsort),
 #endif
 
-    VSF_APPLET_VPLT_ENTRY_FUNC(rand),
-    VSF_APPLET_VPLT_ENTRY_FUNC(srand),
+    VSF_APPLET_VPLT_ENTRY_FUNC_EX(fn_rand, "rand", __vsf_linux_rand),
+    VSF_APPLET_VPLT_ENTRY_FUNC_EX(fn_srand, "srand", __vsf_linux_srand),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(abort),
     VSF_APPLET_VPLT_ENTRY_FUNC(system),

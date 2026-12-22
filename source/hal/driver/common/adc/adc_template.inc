@@ -97,7 +97,6 @@ vsf_err_t vsf_real_adc_get_configuration(vsf_real_adc_t *adc_ptr, vsf_adc_cfg_t 
 
     // Default implementation: not supported, trigger assertion
     VSF_HAL_ASSERT(0);
-
     return VSF_ERR_NOT_SUPPORT;
 }
 #endif
@@ -109,7 +108,6 @@ vsf_err_t vsf_real_adc_ctrl(vsf_real_adc_t *adc_ptr, vsf_adc_ctrl_t ctrl, void *
 
     // Default implementation: not supported, trigger assertion
     VSF_HAL_ASSERT(0);
-
     return VSF_ERR_NOT_SUPPORT;
 }
 #endif
@@ -119,9 +117,7 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
 {
     VSF_HAL_ASSERT(NULL != adc_ptr);
 
-    // Default implementation: not supported, trigger assertion
     VSF_HAL_ASSERT(0);
-
     return 0;
 }
 #endif
@@ -165,6 +161,7 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
 #   define vsf_imp_adc_capability               VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_capability)
 #   define vsf_imp_adc_irq_enable               VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_irq_enable)
 #   define vsf_imp_adc_irq_disable              VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_irq_disable)
+#   define vsf_imp_adc_irq_clear                VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_irq_clear)
 #   define vsf_imp_adc_channel_request_once     VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_channel_request_once)
 #   define vsf_imp_adc_channel_config           VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_channel_config)
 #   define vsf_imp_adc_channel_request          VSF_MCONNECT(VSF_ADC_CFG_IMP_PREFIX, _adc_channel_request)
@@ -180,6 +177,7 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
 #   define vsf_remap_adc_capability             VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_capability)
 #   define vsf_remap_adc_irq_enable             VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_irq_enable)
 #   define vsf_remap_adc_irq_disable            VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_irq_disable)
+#   define vsf_remap_adc_irq_clear              VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_irq_clear)
 #   define vsf_remap_adc_channel_request_once   VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_channel_request_once)
 #   define vsf_remap_adc_channel_config         VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_channel_config)
 #   define vsf_remap_adc_channel_request        VSF_MCONNECT(VSF_ADC_CFG_IMP_REMAP_PREFIX, _adc_channel_request)
@@ -233,6 +231,13 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
         {                                                                               \
             VSF_HAL_ASSERT(adc != NULL);                                                \
             vsf_remap_adc_irq_disable((vsf_remap_adc_t *)adc, irq_mask);                \
+        }                                                                               \
+                                                                                        \
+        vsf_adc_irq_mask_t vsf_imp_adc_irq_clear(vsf_imp_adc_t *adc,                    \
+                vsf_adc_irq_mask_t irq_mask)                                            \
+        {                                                                               \
+            VSF_HAL_ASSERT(adc != NULL);                                                \
+            return vsf_remap_adc_irq_clear((vsf_remap_adc_t *)adc, irq_mask);           \
         }                                                                               \
                                                                                         \
         vsf_err_t vsf_imp_adc_channel_request_once(vsf_imp_adc_t *adc,                  \
@@ -313,10 +318,12 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
 #undef vsf_imp_adc_capability
 #undef vsf_imp_adc_irq_enable
 #undef vsf_imp_adc_irq_disable
+#undef vsf_imp_adc_irq_clear
 #undef vsf_imp_adc_channel_request_once
 #undef vsf_imp_adc_channel_config
 #undef vsf_imp_adc_channel_request
 #undef vsf_imp_adc_get_configuration
+#undef vsf_imp_adc_ctrl
 
 #undef vsf_remap_adc_t
 #undef vsf_remap_adc_init
@@ -327,6 +334,7 @@ vsf_adc_irq_mask_t vsf_real_adc_irq_clear(vsf_real_adc_t *adc_ptr, vsf_adc_irq_m
 #undef vsf_remap_adc_capability
 #undef vsf_remap_adc_irq_enable
 #undef vsf_remap_adc_irq_disable
+#undef vsf_remap_adc_irq_clear
 #undef vsf_remap_adc_channel_request_once
 #undef vsf_remap_adc_channel_config
 #undef vsf_remap_adc_channel_request

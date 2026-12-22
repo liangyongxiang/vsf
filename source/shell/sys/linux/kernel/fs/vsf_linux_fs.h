@@ -87,6 +87,7 @@ typedef struct vsf_linux_fd_op_t {
 
 typedef struct vsf_linux_fd_priv_callback_t {
     short pendind_events;
+    vsf_linux_process_t *owner;
     void *param;
     void (*cb)(vsf_linux_fd_priv_t *priv, void *param, short events, vsf_protect_t orig);
 } vsf_linux_fd_priv_callback_t;
@@ -172,6 +173,7 @@ vsf_class(vsf_linux_stream_priv_t) {
         vsf_stream_t *stream_rx;
         vsf_stream_t *stream_tx;
         vsf_linux_stream_on_evt_t on_evt;
+        void *term_priv;
         bool stream_rx_allocated;
         bool stream_tx_allocated;
     )
@@ -188,9 +190,12 @@ typedef struct vsf_linux_term_priv_t {
     implement(vsf_linux_pipe_priv_t)
     const vsf_linux_fd_op_t *subop;
     struct termios termios;
+    pid_t foreground_pgid;
+    volatile uint8_t sig_pending;
     char esc_type;
     bool line_start;
     bool subop_inited;
+    bool icrnl_pending;
 } vsf_linux_term_priv_t;
 
 typedef struct vsf_linux_key_t vsf_linux_key_t;
@@ -266,7 +271,9 @@ extern int vsf_linux_fd_set_size(int fd, uint64_t size);
 // vsf_linux_fd_xx_trigger/vsf_linux_fd_xx_pend MUST be called scheduler protected
 vsf_linux_fd_priv_callback_t * vsf_linux_fd_claim_calback(vsf_linux_fd_priv_t *priv);
 void vsf_linux_fd_release_calback(vsf_linux_fd_priv_t *priv, vsf_linux_fd_priv_callback_t *callback);
-extern short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linux_trigger_t *trig, vsf_protect_t orig);
+// timeout in ticks, -1 waits forever; returns 0 on timeout or signal interruption
+//  (check trig->sig to tell them apart)
+extern short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linux_trigger_t *trig, vsf_protect_t orig, vsf_timeout_tick_t timeout);
 extern void vsf_linux_fd_set_events(vsf_linux_fd_priv_t *priv, short events, vsf_protect_t orig);
 extern void vsf_linux_fd_set_status(vsf_linux_fd_priv_t *priv, short status, vsf_protect_t orig);
 extern void vsf_linux_fd_clear_status(vsf_linux_fd_priv_t *priv, short status, vsf_protect_t orig);

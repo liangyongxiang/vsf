@@ -368,6 +368,13 @@ __vsf_component_peda_private_entry(__vk_file_open,
             break;
         }
     case VSF_EVT_SYNC:
+        // consume the is_sync_got latch carried by the SYNC grant: a stale
+        // latch misjudges later TIMER wakeups on this eda as
+        // VSF_SYNC_PENDING. the evt guard keeps the INIT immediate-grant
+        // fallthrough out of the cleanup
+        if (evt == VSF_EVT_SYNC) {
+            vsf_eda_sync_get_reason(&__vk_fs.open.lock.use_as__vsf_sync_t, evt);
+        }
 #endif
     do_lookup_child:
         if (vsf_local.name != NULL) {
@@ -789,12 +796,23 @@ vsf_err_t vk_file_seek(vk_file_t *file, int64_t offset, vk_file_whence_t whence)
         pos = offset;
         break;
     case VSF_FILE_SEEK_CUR:
+        // reject a negative resulting position instead of letting the
+        // uint64_t pos wrap around; 0 - (uint64_t)offset is the
+        // well-defined magnitude of a negative offset (INT64_MIN safe)
+        if ((offset < 0) && (file->pos < 0 - (uint64_t)offset)) {
+            return VSF_ERR_INVALID_PARAMETER;
+        }
         pos = file->pos + offset;
         break;
     case VSF_FILE_SEEK_END:
         VSF_FS_ASSERT(!(file->attr & VSF_FILE_ATTR_DIRECTORY));
+        if ((offset < 0) && (file->size < 0 - (uint64_t)offset)) {
+            return VSF_ERR_INVALID_PARAMETER;
+        }
         pos = file->size + offset;
         break;
+    default:
+        return VSF_ERR_INVALID_PARAMETER;
     }
     __vsf_component_call_peda(__vk_file_setpos, err, file,
         .offset     = pos,
@@ -968,6 +986,12 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unmount, vk_fs_unmount)
         err = VSF_ERR_NOT_ENOUGH_RESOURCES;
     case VSF_EVT_RETURN:
         dir->attr &= ~VSF_VFS_FILE_ATTR_MOUNTED;
+        // the subfs fields share storage with d.child_list(union): leave
+        // them dangling and a later close/unlink of the node reads stale
+        // pointers as children(same cleanup as the failed-mount path)
+        dir->subfs.op = NULL;
+        dir->subfs.data = NULL;
+        dir->subfs.root = NULL;
         vsf_eda_return(err);
         break;
     }
@@ -1122,6 +1146,13 @@ __vsf_component_peda_ifs_entry(__vk_vfs_unlink, vk_file_unlink)
                         vsf_dlist_remove(vk_vfs_file_t, use_as__vsf_dlist_node_t, &dir->d.child_list, child);
                     vsf_unprotect_sched(orig);
 #if VSF_USE_HEAP == ENABLED
+                    if (    !(child->attr & VSF_VFS_FILE_ATTR_BOUND_TARGET)
+                        &&  (NULL == child->f.callback.fn_read)
+                        &&  (NULL == child->f.callback.fn_write)
+                        &&  (NULL != child->f.param)) {
+                        vsf_heap_free(child->f.param);
+                        child->f.param = NULL;
+                    }
                     vsf_heap_free(child->name);
 #endif
                     vk_file_free(&child->use_as__vk_file_t);
@@ -1301,8 +1332,9 @@ __vsf_component_peda_ifs_entry(__vk_vfs_close, vk_file_close)
 
 #if VSF_USE_HEAP == ENABLED
     if (    !is_dir
+        &&  !(file->attr & VSF_VFS_FILE_ATTR_BOUND_TARGET)
         &&  (NULL == file->f.callback.fn_read)
-        &&  (NULL== file->f.callback.fn_write)
+        &&  (NULL == file->f.callback.fn_write)
         &&  (NULL != file->f.param)) {
         vsf_heap_free(file->f.param);
         file->f.param = NULL;

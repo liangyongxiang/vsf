@@ -2,17 +2,25 @@ cmake_policy(SET CMP0076 NEW)
 cmake_policy(SET CMP0079 NEW)
 
 if(DEFINED ENV{VSF_PATH})
-    message(STATUS "VSF_PATH: $ENV{VSF_PATH}")
-    set(VSF_SRC_PATH $ENV{VSF_PATH}/source)
+    get_filename_component(__vsf_path "$ENV{VSF_PATH}" ABSOLUTE)
+elseif(VSF_PATH)
+    get_filename_component(__vsf_path "${VSF_PATH}" ABSOLUTE)
 else()
     message(FATAL_ERROR "Please define VSF_PATH")
 endif()
-set(VSF_CMAKE_ROOT $ENV{VSF_PATH}/script/cmake)
+message(STATUS "VSF_PATH: ${__vsf_path}")
+set(VSF_SRC_PATH "${__vsf_path}/source")
+set(VSF_CMAKE_ROOT "${__vsf_path}/script/cmake")
 
 include(${VSF_CMAKE_ROOT}/extensions.cmake)
+include(${VSF_CMAKE_ROOT}/vsf_qa.cmake)
 
-set(VSF_LIB_NAME vsf)
-add_library(${VSF_LIB_NAME} INTERFACE)
+if(NOT DEFINED VSF_LIB_NAME)
+    set(VSF_LIB_NAME vsf)
+endif()
+if(NOT TARGET ${VSF_LIB_NAME})
+    add_library(${VSF_LIB_NAME} INTERFACE)
+endif()
 
 function(vsf_add_sources)
     target_sources(${VSF_LIB_NAME} INTERFACE ${ARGN})
@@ -27,8 +35,13 @@ function(vsf_add_libraries)
     target_link_libraries(${VSF_LIB_NAME} INTERFACE ${ARGN})
 endfunction()
 
-add_executable(${CMAKE_PROJECT_NAME} "")
-target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC
+if(NOT DEFINED VSF_TARGET_NAME)
+    set(VSF_TARGET_NAME ${CMAKE_PROJECT_NAME})
+endif()
+if(NOT TARGET ${VSF_TARGET_NAME})
+    add_executable(${VSF_TARGET_NAME} "")
+endif()
+target_link_libraries(${VSF_TARGET_NAME} PUBLIC
     ${VSF_LIB_NAME}
 )
 
@@ -49,53 +62,53 @@ set(VSF_COMMON_INCLUDE_DIRECTORIES
     ${VSF_TARGET_INCLUDE_DIRECTORIES}
 )
 
-target_compile_definitions(${CMAKE_PROJECT_NAME} PUBLIC
+target_compile_definitions(${VSF_TARGET_NAME} PUBLIC
     ${VSF_TARGET_DEFINITIONS}
     __VSF__
 )
 if(VSF_CPP)
-    target_compile_definitions(${CMAKE_PROJECT_NAME} PUBLIC
+    target_compile_definitions(${VSF_TARGET_NAME} PUBLIC
         __VSF_CPP__
     )
 endif()
 if(VSF_APPLET)
-    target_compile_definitions(${CMAKE_PROJECT_NAME} PUBLIC
+    target_compile_definitions(${VSF_TARGET_NAME} PUBLIC
         __VSF_APPLET__
     )
 endif()
-target_include_directories(${CMAKE_PROJECT_NAME} PUBLIC
+target_include_directories(${VSF_TARGET_NAME} PUBLIC
     ${VSF_COMMON_INCLUDE_DIRECTORIES}
 )
-set(VSF_TARGET_NAME ${CMAKE_PROJECT_NAME})
 
 if(NOT VSF_APPLET AND VSF_HOST_SYSTEM)
-    set(VSF_HOST_SYSTEM_LIB_NAME vsf_host_${VSF_HOST_SYSTEM})
+    set(VSF_HOST_SYSTEM_LIB_NAME ${VSF_LIB_NAME}_host_${VSF_HOST_SYSTEM})
     add_library(${VSF_HOST_SYSTEM_LIB_NAME} STATIC)
     target_include_directories(${VSF_HOST_SYSTEM_LIB_NAME} PRIVATE
         ${VSF_COMMON_INCLUDE_DIRECTORIES}
+        ${VSF_HOST_SYSTEM_INCLUDE_DIRECTORIES}
     )
     target_compile_definitions(${VSF_HOST_SYSTEM_LIB_NAME} PRIVATE
         ${VSF_TARGET_DEFINITIONS}
+        ${VSF_HOST_SYSTEM_DEFINITIONS}
     )
 
-    # no idea why can not simply add ${VSF_HOST_SYSTEM_LIB_NAME}
-    vsf_add_libraries(
-        ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}${VSF_HOST_SYSTEM_LIB_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX}
-    )
+    vsf_add_libraries("$<LINK_ONLY:${VSF_HOST_SYSTEM_LIB_NAME}>")
 endif()
 
 include(${VSF_CMAKE_ROOT}/compilers.cmake)
 
 if(NOT VSF_APPLET)
-    add_subdirectory(${VSF_SRC_PATH} ${CMAKE_CURRENT_BINARY_DIR}/vsf_bin)
-    link_directories(${CMAKE_CURRENT_BINARY_DIR}/vsf_bin)
+    if(NOT VSF_SKIP_SOURCE_SUBDIR)
+        add_subdirectory(${VSF_SRC_PATH} ${CMAKE_CURRENT_BINARY_DIR}/vsf_bin)
+        link_directories(${CMAKE_CURRENT_BINARY_DIR}/vsf_bin)
+    endif()
 
     # libraries are not always suitable for xip elfloader, because relocate to .text sections will maybe generated.
     #   So do not use libraries in applet mode.
     # libraries MUST be placed at the end
-    vsf_add_libraries(
-        m
-    )
+    if(NOT MSVC AND NOT CMAKE_C_SIMULATE_ID STREQUAL "MSVC" AND NOT CMAKE_C_COMPILER_ID MATCHES "^(ARMClang|IAR)$")
+        vsf_add_libraries(m)
+    endif()
 else()
     if(NOT VSF_USE_LINUX)
         message(WARNING "VSF_APPLET is for vsf.linux, so VSF_USE_LINUX MUST be enabled")
@@ -117,8 +130,9 @@ else()
         ${VSF_SRC_PATH}/shell/sys/linux/include/simple_libc/stdint
         ${VSF_SRC_PATH}/shell/sys/linux/include/simple_libc/assert
     )
-    if((${VSF_ARCH_SERIES} STREQUAL "arm") OR (${VSF_ARCH_SERIES} STREQUAL "x64"))
-        # setjmp implementation only supports arm and x64
+    if((${VSF_ARCH_SERIES} STREQUAL "arm") OR (${VSF_ARCH_SERIES} STREQUAL "x64")
+        OR (${VSF_ARCH_SERIES} STREQUAL "rv"))
+        # setjmp implementation only supports arm, x64 and rv
         vsf_add_include_directories(
             ${VSF_SRC_PATH}/shell/sys/linux/include/simple_libc/setjmp
         )
@@ -147,11 +161,11 @@ else()
 #    )
 
     if(VSF_APPLET_SUFFIX)
-        set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+        set_target_properties(${VSF_TARGET_NAME} PROPERTIES
             SUFFIX ${VSF_APPLET_SUFFIX}
         )
     else()
-        set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+        set_target_properties(${VSF_TARGET_NAME} PROPERTIES
             SUFFIX ".elf"
         )
     endif()
@@ -187,21 +201,21 @@ if(LINK_RESULT)
     message(FATAL_ERROR "llvm-link failed with error code: ${LINK_RESULT}")
 endif()
 ]=])
-        add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+        add_custom_command(TARGET ${VSF_TARGET_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E echo "Linking bitcode..."
             COMMAND ${CMAKE_COMMAND}
                 -DLLVM_LINK=${LLVM_LINK}
-                -DOUTPUT=$<TARGET_FILE:${CMAKE_PROJECT_NAME}>
-                -DOBJECTS=$<TARGET_OBJECTS:${CMAKE_PROJECT_NAME}>
-                -DOBJECTS_FILE=${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bc.files
+                -DOUTPUT=$<TARGET_FILE:${VSF_TARGET_NAME}>
+                -DOBJECTS=$<TARGET_OBJECTS:${VSF_TARGET_NAME}>
+                -DOBJECTS_FILE=${CMAKE_BINARY_DIR}/${VSF_TARGET_NAME}.bc.files
                 -P ${LLVM_LINK_SCRIPT}
             COMMENT "Linking LLVM bitcode files"
             VERBATIM
         )
-    else()
+    elseif(CMAKE_SIZE)
         # none bitcode target, show size
-        add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
-            COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+        add_custom_command(TARGET ${VSF_TARGET_NAME} POST_BUILD
+            COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${VSF_TARGET_NAME}>
         )
     endif()
 endif()

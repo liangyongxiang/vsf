@@ -2,6 +2,7 @@
 #define __VSF_LINUX_SYS_REENT_H__
 
 #include "shell/sys/linux/vsf_linux_cfg.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -9,6 +10,8 @@ extern "C" {
 
 struct _reent {
     int _errno;
+    uint32_t _rand_state;
+    uint8_t _rand_seeded;
 };
 
 #define __errno_r(r)  ((r)->_errno)
@@ -19,10 +22,11 @@ extern struct _reent *__vsf_linux_getreent(void);
 #if VSF_LINUX_APPLET_USE_REENT == ENABLED
 typedef struct vsf_linux_reent_vplt_t {
     vsf_vplt_info_t info;
+    VSF_APPLET_VPLT_ENTRY_MOD_DEF(libsys_reent);
 
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(__vsf_linux_getreent);
-    // implement __vsf_linux_errno for compatibility because older image need this
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(__vsf_linux_errno);
+    VSF_APPLET_VPLT_ENTRY_FUNC_DEF(__errno);
 } vsf_linux_reent_vplt_t;
 #   ifndef __VSF_APPLET__
 extern __VSF_VPLT_DECORATOR__ vsf_linux_reent_vplt_t vsf_linux_reent_vplt;

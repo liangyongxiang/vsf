@@ -1,0 +1,78 @@
+# =============================================================================
+# VSF 全仓通用 Clang AST 基线规则（.clang-query，中文可读版）
+#
+# 与根目录 .clang-tidy 配套：所有域与基线文件都会自动执行本文件中的通用规则。
+# 领域专属规则（如 HAL 驱动 / EDA 约束）放在 script/qa/domains/<域>/rules.clang-query。
+# 豁免语法: // vsf-qa: allow-<规则ID> (<具体原因>)
+# =============================================================================
+
+set output diag
+
+# -----------------------------------------------------------------------------
+# 规则 1: empty-conditional
+# 意图: 禁止 `if (cond);` 这种空语句条件分支（常见误加分号导致逻辑失效）
+# -----------------------------------------------------------------------------
+# rule-msg: empty-conditional: 禁止空条件分支 `if (cond);`（请检查是否误加分号）
+m ifStmt(
+    isExpansionInMainFile(),
+    hasThen(nullStmt())
+  ).bind("empty-conditional")
+
+# -----------------------------------------------------------------------------
+# 规则 2: extern-prototype-in-c
+# 意图: 禁止在 .c 文件中私自手写非 static 函数原型绕过头文件声明（容易造成签名漂移）
+# 允许: 带 __attribute__((weak)) 或 __attribute__((alias(...))) 的启动文件/中断向量弱符号声明
+# -----------------------------------------------------------------------------
+# rule-msg: extern-prototype-in-c: 禁止在 .c 中手写 extern/非 static 函数原型，请通过对应头文件声明
+m functionDecl(
+    isExpansionInMainFile(),
+    unless(isStaticStorageClass()),
+    unless(isDefinition()),
+    unless(hasAttr("attr::Weak")),
+    unless(hasAttr("attr::Alias"))
+  ).bind("extern-prototype-in-c")
+
+# -----------------------------------------------------------------------------
+# 规则 3: protect-region-escape
+# 意图: vsf_protect_region() / vsf_interrupt_safe() / vsf_forced_sched_safe()
+#       展开为 for(...; region->enter(); region->leave(status))，在块内直接
+#       return 会跳过 leave() 导致中断或调度保护永久未恢复！
+# -----------------------------------------------------------------------------
+# rule-msg: protect-region-escape: 禁止在 vsf_protect_region / vsf_interrupt_safe 块内直接 return（会跳过 leave() 导致关中断泄漏）
+m returnStmt(
+    isExpansionInMainFile(),
+    hasAncestor(forStmt(
+      hasIncrement(hasDescendant(callExpr(
+        callee(expr(ignoringParenImpCasts(
+          memberExpr(member(fieldDecl(hasName("leave"))))
+        )))
+      )))
+    ))
+  ).bind("protect-region-escape")
+
+# -----------------------------------------------------------------------------
+# 规则 4: vsf-tick-direct-compare（按定时器位宽自动判断）
+# 意图: 当比较双方存在非 64 位整型（如 32 位 vsf_systimer_tick_t 或将时间戳截断
+#       存进 uint32_t 字段）时，禁止用 < / <= / > / >= 直接比较自由运行的单调时钟，
+#       32 位计数回绕后大小关系直接翻转，导致超时提前触发或永久挂死。
+# 自动豁免: 当比较双方均为 64 位整型（uint64_t / int64_t / unsigned long long /
+#       long long，不会在设备寿命内回绕）时，自动放行不误报。
+# 正确: 32 位定时必须用模减法计算差值再比较，例如：
+#       (uint32_t)(vsf_systimer_get_ms() - start) < timeout
+#       或统一用 uint64_t 保存 64 位 systimer 时间戳。
+# -----------------------------------------------------------------------------
+# rule-msg: vsf-tick-direct-compare: <=32 位时钟禁止直接用 </<=/>/>= 比较 vsf_systimer_get_*（回绕失效，请改用模减法差值比较或 64 位时间戳）
+let wide64 qualType(anyOf(asString("uint64_t"), asString("int64_t"), hasCanonicalType(anyOf(asString("unsigned long long"), asString("long long"), asString("const unsigned long long"), asString("const long long"), asString("volatile unsigned long long"), asString("volatile long long")))))
+let narrowInt qualType(isInteger(), unless(wide64))
+let tickGet callExpr(callee(functionDecl(hasAnyName("vsf_systimer_get_tick", "vsf_systimer_get_ms", "vsf_systimer_get_us"))))
+let tickCall callExpr(anyOf(tickGet, allOf(callee(functionDecl(hasAnyName("vsf_systimer_tick_to_ms", "vsf_systimer_tick_to_us"))), hasArgument(0, ignoringParenCasts(tickGet)))))
+let tickStamp expr(ignoringParenCasts(anyOf(tickCall, binaryOperator(hasOperatorName("+"), hasEitherOperand(ignoringParenCasts(tickCall))))))
+let tickOrigin expr(anyOf(tickStamp, ignoringParenCasts(declRefExpr(to(varDecl(hasInitializer(tickStamp)))))))
+let tickNarrow expr(ignoringParenImpCasts(anyOf(allOf(hasType(narrowInt), unless(integerLiteral())), memberExpr(member(fieldDecl(isBitField(), unless(hasBitWidth(64))))), allOf(tickStamp, ignoringParenCasts(callExpr(hasType(narrowInt)))), castExpr(hasSourceExpression(ignoringParenImpCasts(hasType(narrowInt)))))))
+m binaryOperator(
+    isExpansionInMainFile(),
+    hasAnyOperatorName("<", "<=", ">", ">="),
+    hasEitherOperand(tickOrigin),
+    hasEitherOperand(tickNarrow),
+    unless(hasEitherOperand(expr(ignoringParenImpCasts(binaryOperator(hasOperatorName("-"))))))
+  ).bind("vsf-tick-direct-compare")

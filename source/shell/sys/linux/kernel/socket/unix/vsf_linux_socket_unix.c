@@ -187,7 +187,7 @@ static ssize_t __vsf_linux_socket_unix_write(vsf_linux_fd_t *sfd, const void *bu
     vsf_linux_socket_unix_priv_t *priv = (vsf_linux_socket_unix_priv_t *)sfd->priv;
     const struct msghdr *msg = priv->msg_tx;
 
-    if ((msg->msg_control != NULL) && (msg->msg_controllen > 0)) {
+    if ((msg != NULL) && (msg->msg_control != NULL) && (msg->msg_controllen > 0)) {
         VSF_LINUX_ASSERT(NULL == priv->target);
         struct msghdr *tx_msg = __malloc_ex(vsf_linux_resources_process(), sizeof(*msg) + msg->msg_controllen);
         if (NULL == priv->target) {
@@ -333,7 +333,7 @@ static int __vsf_linux_socket_unix_accept(vsf_linux_socket_priv_t *socket_priv, 
         orig = vsf_protect_sched();
         vsf_dlist_remove_head(vsf_linux_socket_unix_priv_t, sock_node, &priv->listener.accept_list, priv_remote);
         if (NULL == priv_remote) {
-            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig)) {
+            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig, -1)) {
                 // triggered by signal
                 return -1;
             }

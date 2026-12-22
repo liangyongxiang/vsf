@@ -35,9 +35,38 @@
 #endif
 
 #ifndef VSF_ELFLOADER_CFG_DYNAMIC_CAN_XIP
-#   ifdef __CPU_ARM__
+#   if defined(__CPU_ARM__) || defined(__CPU_RV__) || defined(__CPU_RISCV__)
 #       define VSF_ELFLOADER_CFG_DYNAMIC_CAN_XIP    ENABLED
 #   endif
+#endif
+
+#ifndef VSF_ELFLOADER_CFG_STRICT_LINK
+#   define VSF_ELFLOADER_CFG_STRICT_LINK            DISABLED
+#endif
+
+// log2 of the alignment requested for the base of the loaded segment
+// (ram_base). Every load address of the image is computed from that base
+// (ram_base + vaddr - ram_base_vaddr), so with 0 the low bits of every
+// location follow whatever the heap hands out at exec time, while with N the
+// low N bits of every location are decided by the link layout alone.
+//
+// Use this for a platform-specific base alignment requirement, or when an
+// image needs a reproducible address phase. For the latter, N must cover the
+// phase bits used by the link layout; smaller N leaves the higher phase bits
+// to the heap.
+//
+// Alignment alone does not guarantee better performance. The useful value,
+// if any, is specific to the image and execution mode. Keep 0 unless a target
+// or an image has a demonstrated placement requirement; 0 preserves the
+// historical behaviour. A link-time phase pin and a change to ram_base
+// alignment are separate variables from the image's internal section layout.
+//
+// Constraints and cost: 2**N must be a power of two (vsf_heap_malloc_aligned
+// asserts it), and the allocation asks for up to 2**N - 1 extra bytes. Any
+// change to the writable segment layout (code, rodata, imports) changes the
+// phase, so it has to be re-taken on the final binary.
+#ifndef VSF_ELFLOADER_CFG_RAM_BASE_ALIGN_BIT
+#   define VSF_ELFLOADER_CFG_RAM_BASE_ALIGN_BIT     (0)
 #endif
 
 /*============================ MACROFIED FUNCTIONS ===========================*/
@@ -58,6 +87,7 @@ typedef struct vsf_elfloader_info_t {
     Elf_Word memsz;
     Elf_Word memstart_xip;
     Elf_Word memsz_xip;
+    Elf_Word memstart_w;
 
     // for .dynamic
     struct {
@@ -71,6 +101,10 @@ typedef struct vsf_elfloader_info_t {
         Elf_Addr relsz;
         Elf_Addr pltrel;
         Elf_Addr jmprel;
+        Elf_Addr init_array;
+        Elf_Addr init_arraysz;
+        Elf_Addr fini_array;
+        Elf_Addr fini_arraysz;
 
         uint32_t external_fn_num;
     } dynamic;
@@ -84,6 +118,7 @@ typedef struct vsf_elfloader_info_t {
 
     uintptr_t entry_offset_in_file;
     bool has_dynamic;
+    bool has_single_init_fini;
     bool link_fail;
 } vsf_elfloader_info_t;
 
@@ -156,7 +191,7 @@ void vsf_elfloader_cleanup(vsf_elfloader_t *elfloader)
     elfloader->target = NULL;
     vsf_elfloader_arch_fini_plt(elfloader);
     if (elfloader->ram_base != NULL) {
-        vsf_loader_free(elfloader, VSF_LOADER_MEM_RW, elfloader->ram_base);
+        vsf_loader_free(elfloader, elfloader->is_xip ? VSF_LOADER_MEM_RW : VSF_LOADER_MEM_RWX, elfloader->ram_base);
         elfloader->ram_base = NULL;
     }
     if ((elfloader->vplt_out != NULL) && (elfloader->free_vplt != NULL)) {
@@ -253,25 +288,36 @@ int vsf_elfloader_foreach_program_header(vsf_elfloader_t *elfloader, vsf_loader_
 
 int vsf_elfloader_call_init_array(vsf_elfloader_t *elfloader)
 {
-    if (elfloader->initarr != 0) {
-        // TODO: call init
-        VSF_SERVICE_ASSERT(false);
+    // array entries were relocated to actual runtime addresses together with
+    // the rest of the writable segment; the array itself lives in ram_base,
+    // so it is never freed here(cleanup frees ram_base)
+    if ((elfloader->initarr != NULL) && !elfloader->initarr_done) {
+        void (**array)(void) = (void (**)(void))elfloader->initarr;
+        uint32_t num = elfloader->initarr_sz / sizeof(void (*)(void));
 
-        vsf_loader_free(elfloader, VSF_LOADER_MEM_RW, elfloader->initarr);
-        elfloader->initarr = NULL;
-        return -1;
+        elfloader->initarr_done = true;
+        for (uint32_t i = 0; i < num; i++) {
+            array[i]();
+        }
     }
     return 0;
 }
 
 void vsf_elfloader_call_fini_array(vsf_elfloader_t *elfloader)
 {
-    if (elfloader->initarr != 0) {
-        // TODO: call fini
-        VSF_SERVICE_ASSERT(false);
+    // fini runs only after init ran(objects never constructed must not be
+    // destructed), in reverse registration order per the ELF ABI, at most
+    // once(the _start fini path and dlclose both land here - the second
+    // caller must observe a no-op)
+    if ((elfloader->finiarr != NULL) && elfloader->initarr_done && !elfloader->finiarr_done) {
+        void (**array)(void) = (void (**)(void))elfloader->finiarr;
+        uint32_t num = elfloader->finiarr_sz / sizeof(void (*)(void));
 
-        vsf_loader_free(elfloader, VSF_LOADER_MEM_RW, elfloader->finiarr);
-        elfloader->finiarr = NULL;
+        elfloader->finiarr_done = true;
+        while (num > 0) {
+            num--;
+            array[num]();
+        }
     }
 }
 
@@ -322,6 +368,11 @@ static int __vsf_elfloader_load_cb(vsf_elfloader_t *elfloader, vsf_loader_target
             if (linfo->memstart > header->p_vaddr) {
                 linfo->memstart = header->p_vaddr;
             }
+            if ((header->p_flags & PF_W) != 0) {
+                if (linfo->memstart_w > header->p_vaddr) {
+                    linfo->memstart_w = header->p_vaddr;
+                }
+            }
             if (target->support_xip && ((header->p_flags & PF_W) != 0)) {
                 if (linfo->memstart_xip != (Elf_Word)-1) {
                     uintptr_t offset = header->p_vaddr - (linfo->memstart_xip + linfo->memsz_xip);
@@ -355,6 +406,15 @@ static int __vsf_elfloader_load_cb(vsf_elfloader_t *elfloader, vsf_loader_target
             case DT_RELSZ:      linfo->dynamic.relsz = dyn.d_un.d_ptr;      break;
             case DT_PLTREL:     linfo->dynamic.pltrel = dyn.d_un.d_ptr;     break;
             case DT_JMPREL:     linfo->dynamic.jmprel = dyn.d_un.d_ptr;     break;
+            case DT_INIT_ARRAY:     linfo->dynamic.init_array = dyn.d_un.d_ptr;         break;
+            case DT_INIT_ARRAYSZ:   linfo->dynamic.init_arraysz = dyn.d_un.d_ptr;       break;
+            case DT_FINI_ARRAY:     linfo->dynamic.fini_array = dyn.d_un.d_ptr;         break;
+            case DT_FINI_ARRAYSZ:   linfo->dynamic.fini_arraysz = dyn.d_un.d_ptr;       break;
+            // single-function init/fini(crt0-style DT_INIT/DT_FINI) is not
+            // executed by this loader; images carrying them would silently
+            // lose their ctors, so fail the load instead
+            case DT_INIT:
+            case DT_FINI:       linfo->has_single_init_fini = true;         break;
             }
             i++;
         } while (dyn.d_tag != DT_NULL);
@@ -402,10 +462,17 @@ static int __vsf_elfloader_rel_rela(vsf_elfloader_t *elfloader, vsf_loader_targe
 
                 if (vsf_elfloader_arch_link(elfloader, symname, &tgtvalue) < 0) {
                     vsf_trace_warning("fail to locate %s, application will hang if this API is called" VSF_TRACE_CFG_LINEEND, symname);
-                    // do not issue error, because if application maybe not call these APIs
-                    // linfo->link_fail = true;
+#if VSF_ELFLOADER_CFG_STRICT_LINK == ENABLED
+                    linfo->link_fail = true;
+#endif
                     continue;
                 }
+#ifdef VSF_ELFLOADER_TRACE_LINK
+                // TEMP stage-1 wedge diagnosis (evidence 1.5): print every
+                // resolved import so a garbage target stands out; remove
+                // with the diagnostic.
+                printf("ldbg: %s -> %p\r\n", symname, (void *)(uintptr_t)tgtvalue);
+#endif
             } else if (__vsf_elfloader_is_vaddr_loaded(elfloader, u.rel->r_offset)) {
                 tgtvalue = (Elf_Addr)0;
                 if (parse_only) { continue; }
@@ -470,10 +537,12 @@ int vsf_elfloader_load(vsf_elfloader_t *elfloader, vsf_loader_target_t *target)
     linfo.memsz = 0;
     linfo.memsz_xip = 0;
     linfo.memstart_xip = (Elf_Word)-1;
+    linfo.memstart_w = (Elf_Word)-1;
     linfo.memstart = (Elf_Word)-1;
     memset(&linfo.dynamic, 0, sizeof(linfo.dynamic));
     memset(&linfo.export, 0, sizeof(linfo.export));
     linfo.has_dynamic = false;
+    linfo.has_single_init_fini = false;
     elfloader->target = target;
 
 second_round_for_ram_base:
@@ -499,7 +568,7 @@ second_round_for_ram_base:
     }
 
     if ((elfloader->ram_base_size > 0) && (NULL == elfloader->ram_base)) {
-        elfloader->ram_base = vsf_loader_malloc(elfloader, elfloader->is_xip ? VSF_LOADER_MEM_RW : VSF_LOADER_MEM_RWX, elfloader->ram_base_size, 0);
+        elfloader->ram_base = vsf_loader_malloc(elfloader, elfloader->is_xip ? VSF_LOADER_MEM_RW : VSF_LOADER_MEM_RWX, elfloader->ram_base_size, VSF_ELFLOADER_CFG_RAM_BASE_ALIGN_BIT);
         if (NULL == elfloader->ram_base) {
             vsf_trace_error("fail to allocate ram_base" VSF_TRACE_CFG_LINEEND);
             goto cleanup_and_fail;
@@ -553,6 +622,32 @@ second_round_for_ram_base:
         if (linfo.link_fail) {
             goto cleanup_and_fail;
         }
+
+        // init/fini arrays: the tags point into the writable segment, whose
+        // entries the relocation pass above already turned into actual
+        // runtime addresses(R_RISCV_RELATIVE goes through remap in the arch
+        // relocate). only the array locations need mapping here; they live
+        // inside ram_base, so they are freed with it and never separately
+        if (linfo.has_single_init_fini) {
+            vsf_trace_error("DT_INIT/DT_FINI not supported, use .init_array/.fini_array" VSF_TRACE_CFG_LINEEND);
+            goto cleanup_and_fail;
+        }
+        if (linfo.dynamic.init_arraysz > 0) {
+            elfloader->initarr = vsf_elfloader_remap(elfloader, (void *)(uintptr_t)linfo.dynamic.init_array);
+            if (NULL == elfloader->initarr) {
+                vsf_trace_error("fail to locate init_array" VSF_TRACE_CFG_LINEEND);
+                goto cleanup_and_fail;
+            }
+            elfloader->initarr_sz = (uint32_t)linfo.dynamic.init_arraysz;
+        }
+        if (linfo.dynamic.fini_arraysz > 0) {
+            elfloader->finiarr = vsf_elfloader_remap(elfloader, (void *)(uintptr_t)linfo.dynamic.fini_array);
+            if (NULL == elfloader->finiarr) {
+                vsf_trace_error("fail to locate fini_array" VSF_TRACE_CFG_LINEEND);
+                goto cleanup_and_fail;
+            }
+            elfloader->finiarr_sz = (uint32_t)linfo.dynamic.fini_arraysz;
+        }
     }
 
     base = elfloader->is_xip ? (uintptr_t)target->object : (uintptr_t)elfloader->ram_base;
@@ -577,6 +672,17 @@ second_round_for_ram_base:
                 if (!vsf_loader_read(target, dynstr_offset + sym.st_name, symbol_name, sizeof(symbol_name))) {
                     return -1;
                 }
+                // a symbol name at least as long as the buffer has no room
+                // for the NUL terminator: the strlen below would read past
+                // the stack buffer, and registering a truncated name would
+                // silently never match a lookup. fail the load instead;
+                // increase VSF_ELFLOADER_CFG_MAX_SYM_LEN to cover the
+                // longest exported symbol name of the image
+                if (NULL == memchr(symbol_name, '\0', sizeof(symbol_name))) {
+                    vsf_trace_error("export symbol name \"%.*s...\" too long, increase VSF_ELFLOADER_CFG_MAX_SYM_LEN" VSF_TRACE_CFG_LINEEND,
+                        (int)sizeof(symbol_name) - 1, symbol_name);
+                    goto cleanup_and_fail;
+                }
 
                 size_t symbol_len = strlen(symbol_name) + 1;
                 if ((STB_GLOBAL == ELF_ST_BIND(sym.st_info)) && (sym.st_size > 0)) {
@@ -585,7 +691,12 @@ second_round_for_ram_base:
                         linfo.export.str_len += symbol_len;
                     } else {
                         linfo.export.vplt_entry->name = linfo.export.str;
-                        linfo.export.vplt_entry->ptr = (void *)((uintptr_t)sym.st_value + base);
+                        /* vsf_elfloader_remap handles the vaddr->real mapping
+                         *  for both XIP(object + vaddr2off, RX p_offset!=0) and
+                         *  RAM-loaded(ram_base + vaddr - ram_base_vaddr); the
+                         *  plain "st_value + base" was wrong whenever the RX
+                         *  segment's file offset differed from its vaddr */
+                        linfo.export.vplt_entry->ptr = vsf_elfloader_remap(elfloader, (void *)(uintptr_t)sym.st_value);
                         strcpy(linfo.export.str, symbol_name);
                         linfo.export.str += symbol_len;
                         linfo.export.vplt_entry++;
@@ -594,19 +705,43 @@ second_round_for_ram_base:
             }
 
             if (NULL == elfloader->vplt_out) {
-                int total_byte_size = sizeof(vsf_vplt_info_t) + linfo.export.num * sizeof(vsf_vplt_entry_t) + linfo.export.str_len;
+                const char *module_name = (target->name != NULL) ? target->name : "module";
+                const char *module_base = module_name;
+                for (const char *p = module_name; *p != '\0'; p++) {
+                    if ((*p == '/') || (*p == '\\')) {
+                        module_base = p + 1;
+                    }
+                }
+                const char *module_ext = strrchr(module_base, '.');
+                size_t module_name_len = (module_ext != NULL) ?
+                    (size_t)(module_ext - module_base) : strlen(module_base);
+                if (0 == module_name_len) {
+                    module_base = "module";
+                    module_name_len = sizeof("module") - 1;
+                }
+
+                int total_byte_size = sizeof(vsf_vplt_info_t)
+                    + (linfo.export.num + 1) * sizeof(vsf_vplt_entry_t)
+                    + linfo.export.str_len + module_name_len + 1;
                 elfloader->vplt_out = elfloader->alloc_vplt(total_byte_size);
                 if (NULL == elfloader->vplt_out) {
                     goto cleanup_and_fail;
                 }
 
                 vsf_vplt_info_t *vplt_info = elfloader->vplt_out;
-                vplt_info->entry_num = linfo.export.num;
+                vplt_info->entry_num = linfo.export.num + 1;
                 vplt_info->final = true;
                 vplt_info->major = 0;
                 vplt_info->minor = 0;
-                linfo.export.vplt_entry = (vsf_vplt_entry_t *)&vplt_info[1];
-                linfo.export.str = (char *)linfo.export.vplt_entry + linfo.export.num * sizeof(vsf_vplt_entry_t);
+                vsf_vplt_entry_t *vplt_entry = (vsf_vplt_entry_t *)&vplt_info[1];
+                char *export_str = (char *)vplt_entry
+                    + (linfo.export.num + 1) * sizeof(vsf_vplt_entry_t);
+                vplt_entry->name = export_str + linfo.export.str_len;
+                vplt_entry->ptr = vplt_info;
+                memcpy((char *)vplt_entry->name, module_base, module_name_len);
+                ((char *)vplt_entry->name)[module_name_len] = '\0';
+                linfo.export.vplt_entry = &vplt_entry[1];
+                linfo.export.str = export_str;
 
                 linfo.export.num = 0;
                 linfo.export.str_len = 0;
@@ -621,6 +756,15 @@ second_round_for_ram_base:
     if (vsf_elfloader_get_section(elfloader, target, ".got", &header) > 0) {
         elfloader->static_base = (uint8_t *)elfloader->static_base + header.sh_addr - elfloader->ram_base_vaddr;
         elfloader->is_got = true;
+    } else if (!elfloader->is_xip && (linfo.memstart_w != (Elf_Word)-1)) {
+        /* no .got section: images built with a dedicated static-base register
+         * convention anchor static data at the first writable segment.
+         * ram-loaded images copy the whole image from its min p_vaddr
+         * (including read-only segments), so re-anchor static_base there;
+         * xip images need no fixup, their ram_base_vaddr already is the
+         * writable-segment start. */
+        elfloader->static_base = (uint8_t *)elfloader->static_base + linfo.memstart_w - elfloader->ram_base_vaddr;
+        elfloader->is_got = true;
     }
 
 #if VSF_ARCH_CFG_CALLSTACK_TRACE == ENABLED
@@ -634,6 +778,11 @@ second_round_for_ram_base:
     elfloader->entry = elfloader->is_xip ?
                         (void *)(target->object + linfo.entry_offset_in_file)
                     :   (void *)((uintptr_t)elfloader->ram_base + linfo.elf_hdr.e_entry - elfloader->ram_base_vaddr);
+#ifdef ESP32S31_LOADER_ALIGN_DIAG
+    if (!elfloader->is_xip && (elfloader->ram_base != NULL)) {
+        vsf_arch_code_sync((uintptr_t)elfloader->ram_base, elfloader->ram_base_size);
+    }
+#endif
     return 0;
 
 cleanup_and_fail:

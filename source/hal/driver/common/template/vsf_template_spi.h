@@ -32,6 +32,9 @@ extern "C" {
 /**
  * \~english
  * @brief Enable multi-class support by default for maximum availability.
+ * @note May be called while transfers are in progress; poll until fsm_rt_cpl is returned.
+ *       Once fsm_rt_cpl is returned, ongoing transfers are aborted without completion callbacks
+ *       and transfer buffers may be safely released.
  *
  * \~chinese
  * @brief 默认启用多类支持，以获得最大可用性。
@@ -283,7 +286,7 @@ extern "C" {
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_spi_capability_t, spi, capability,            VSF_MCONNECT(__prefix_name, _t) *spi_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            spi, cs_active,             VSF_MCONNECT(__prefix_name, _t) *spi_ptr, uint_fast8_t index) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            spi, cs_inactive,           VSF_MCONNECT(__prefix_name, _t) *spi_ptr, uint_fast8_t index) \
-    __VSF_HAL_TEMPLATE_API(__prefix_name, void,                 spi, fifo_transfer,         VSF_MCONNECT(__prefix_name, _t) *spi_ptr, void *out_buffer_ptr, uint_fast32_t *out_offset_ptr, void *in_buffer_ptr, uint_fast32_t *in_offset_ptr, uint_fast32_t cnt) \
+    __VSF_HAL_TEMPLATE_API(__prefix_name, void,                 spi, fifo_transfer,         VSF_MCONNECT(__prefix_name, _t) *spi_ptr, void *out_buffer_ptr, uint_fast32_t *out_offset_ptr, void *in_buffer_ptr, uint_fast32_t *in_offset_ptr, uint_fast32_t count) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            spi, request_transfer,      VSF_MCONNECT(__prefix_name, _t) *spi_ptr, void *out_buffer_ptr, void *in_buffer_ptr, uint_fast32_t count) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            spi, cancel_transfer,       VSF_MCONNECT(__prefix_name, _t) *spi_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, void,                 spi, get_transferred_count, VSF_MCONNECT(__prefix_name, _t) *spi_ptr, uint_fast32_t * sent_count, uint_fast32_t *received_count) \
@@ -1205,12 +1208,12 @@ extern fsm_rt_t vsf_spi_enable(vsf_spi_t *spi_ptr);
  * @brief Disable a SPI instance from operation
  * @param[in,out] spi_ptr: Pointer to SPI instance structure @ref vsf_spi_t
  * @return fsm_rt_t: fsm_rt_cpl if SPI was disabled immediately, fsm_rt_on_going if disabling is in progress
- * @note Any ongoing transfers should be completed or cancelled before disabling
  * \~chinese
  * @brief 禁用 SPI 实例
  * @param[in,out] spi_ptr: 指向结构体 @ref vsf_spi_t 的指针
  * @return fsm_rt_t: 如果 SPI 立即禁用则返回 fsm_rt_cpl，如果禁用正在进行中则返回 fsm_rt_on_going
- * @note 在禁用前应完成或取消所有正在进行的传输
+ * @note 允许在传输进行中调用；返回 fsm_rt_on_going 时需继续调用直至返回 fsm_rt_cpl。
+ *       返回 fsm_rt_cpl 后，在途传输已中止且不触发完成回调，缓冲区可安全释放。
  */
 extern fsm_rt_t vsf_spi_disable(vsf_spi_t *spi_ptr);
 
@@ -1396,8 +1399,13 @@ extern void vsf_spi_fifo_transfer(vsf_spi_t *spi_ptr,
  * @param[in] out_buffer_ptr: Pointer to data to transmit (NULL for receive-only)
  * @param[out] in_buffer_ptr: Pointer to buffer for received data (NULL for transmit-only)
  * @param[in] count: Number of data units to transfer (can be 0 for QSPI operations with only command/address phases)
- * @return vsf_err_t: VSF_ERR_NONE if transfer started successfully, or error code
- * @note This is an asynchronous operation, register for completion interrupts to be notified
+ * @return vsf_err_t: VSF_ERR_NONE if the transfer was successfully started, or error code
+ * @note This is an asynchronous API. A VSF_ERR_NONE return only means the transfer was
+ *       started, NOT that it has completed. Completion is signaled through the ISR callback
+ *       registered in cfg.isr (see vsf_spi_init) via VSF_SPI_IRQ_MASK_TX_CPL /
+ *       VSF_SPI_IRQ_MASK_RX_CPL.
+ * @note out_buffer_ptr and in_buffer_ptr must remain valid until completion is signaled;
+ *       in_buffer_ptr content is undefined before completion.
  * @note Data unit size is determined by the configured data size in SPI mode (@ref vsf_spi_mode_t)
  * @note Buffer size requirements: 4-8 bits = 1 byte, 9-16 bits = 2 bytes, 17-32 bits = 4 bytes per data unit
  * @note If both out_buffer_ptr and in_buffer_ptr are not NULL, data is exchanged in full-duplex mode
@@ -1415,7 +1423,11 @@ extern void vsf_spi_fifo_transfer(vsf_spi_t *spi_ptr,
  * @param[out] in_buffer_ptr: 指向用于接收数据的缓冲区指针（仅发送时为 NULL）
  * @param[in] count: 要传输的数据单元数量（对于仅有命令/地址阶段的 QSPI 操作可以为 0）
  * @return vsf_err_t: 如果传输成功启动则返回 VSF_ERR_NONE，否则返回错误码
- * @note 这是一个异步操作，注册完成中断以获得通知
+ * @note 这是一个异步 API。返回 VSF_ERR_NONE 只表示传输已经启动，并不代表传输已经完成。
+ *       完成通过在 cfg.isr 中注册的回调（参见 vsf_spi_init）经 VSF_SPI_IRQ_MASK_TX_CPL /
+ *       VSF_SPI_IRQ_MASK_RX_CPL 中断通知。
+ * @note out_buffer_ptr 和 in_buffer_ptr 在完成通知之前必须保持有效；in_buffer_ptr 的内容
+ *       在完成前是未定义的。
  * @note 数据单元大小由 SPI 模式中配置的数据大小决定（@ref vsf_spi_mode_t）
  * @note 缓冲区大小要求：4-8 位 = 1 字节，9-16 位 = 2 字节，17-32 位 = 4 字节每个数据单元
  * @note 如果 out_buffer_ptr 和 in_buffer_ptr 都不为 NULL，则以全双工模式交换数据
@@ -1433,13 +1445,16 @@ extern vsf_err_t vsf_spi_request_transfer(vsf_spi_t *spi_ptr, void *out_buffer_p
  * \~english
  * @brief Cancel an ongoing SPI transfer operation
  * @param[in,out] spi_ptr: Pointer to SPI instance structure @ref vsf_spi_t
- * @return vsf_err_t: VSF_ERR_NONE if cancellation was successful, or error code
- * @note SPI hardware may not be able to cancel immediately if busy
+ * @return vsf_err_t: VSF_ERR_NONE if cancellation was successful (including when idle), or error code
+ * @note Cancels synchronously. When VSF_ERR_NONE is returned, the transfer is stopped without
+ *       a completion callback and transfer buffers may be safely released; calling while idle
+ *       returns VSF_ERR_NONE. Use vsf_spi_get_transferred_count() to get the transferred count.
  * \~chinese
  * @brief 取消正在进行的 SPI 传输操作
  * @param[in,out] spi_ptr: 指向 SPI 实例结构体 @ref vsf_spi_t 的指针
- * @return vsf_err_t: 如果成功取消则返回 VSF_ERR_NONE，否则返回错误码
- * @note 如果硬件忙，可能无法立即取消传输
+ * @return vsf_err_t: 如果成功取消（含空闲时调用）则返回 VSF_ERR_NONE，否则返回错误码
+ * @note 同步取消。返回 VSF_ERR_NONE 时传输已停止且不会触发完成回调，缓冲区可安全释放；
+ *       空闲时调用同样返回 VSF_ERR_NONE。取消前已传输数量可通过 vsf_spi_get_transferred_count() 获取。
  */
 extern vsf_err_t vsf_spi_cancel_transfer(vsf_spi_t *spi_ptr);
 

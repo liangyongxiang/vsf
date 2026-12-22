@@ -388,7 +388,14 @@ void vsf_trace_dump_stack(void)
 
 void vsf_trace_assert(const char *expr, const char *file, int line, const char *func)
 {
-    vsf_trace_error("%s:%d %s -- assertion failed on %s" VSF_TRACE_CFG_LINEEND, file, line, func, NULL == expr ? "unknown" : expr);
+#if (VSF_USE_TEST == ENABLED) && (VSF_TEST_CFG_ASSERT_TRAP == ENABLED)
+    extern bool vsf_test_on_assert_fail(const char *file, uint32_t line, const char *expr);
+    (void)vsf_test_on_assert_fail(file, (uint32_t)line, expr);
+#endif
+    vsf_trace_error("%s:%d %s -- assertion failed on %s" VSF_TRACE_CFG_LINEEND,
+                    NULL == file ? "?" : file, line,
+                    NULL == func ? "?" : func,
+                    NULL == expr ? "unknown" : expr);
 #if VSF_ARCH_CFG_CALLSTACK_TRACE == ENABLED
     vsf_trace_dump_stack();
 #endif
@@ -398,6 +405,7 @@ void vsf_trace_assert(const char *expr, const char *file, int line, const char *
 #if VSF_APPLET_USE_TRACE == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_trace_vplt_t vsf_trace_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_trace_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libtrace, vsf_trace_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(__vsf_trace_buffer),
     VSF_APPLET_VPLT_ENTRY_FUNC(__vsf_trace_output),

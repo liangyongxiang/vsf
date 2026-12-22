@@ -46,6 +46,8 @@
 #define vsf_multiplex_spi_protect                   vsf_protect(VSF_MULTIPLEXER_SPI_PROTECT_LEVEL)
 #define vsf_multiplex_spi_unprotect                 vsf_unprotect(VSF_MULTIPLEXER_SPI_PROTECT_LEVEL)
 
+#define VSF_SPI_MULTIPLEX_INTERNAL_IRQ_MASK         VSF_SPI_IRQ_MASK_CPL
+
 /*============================ MACROFIED FUNCTIONS ===========================*/
 /*============================ TYPES =========================================*/
 /*============================ GLOBAL VARIABLES ==============================*/
@@ -139,6 +141,11 @@ static vsf_err_t __spi_init_en_req(vsf_multiplex_spi_t *m_spi_ptr, bool need_rec
     }
 
     if (need_reconf) {
+        if (spi_info_ptr->irq_mask != 0) {
+            vsf_spi_irq_disable(spi, spi_info_ptr->irq_mask);
+            spi_info_ptr->irq_mask = 0;
+        }
+
         vsf_spi_cfg_t local_cfg = m_spi_ptr->spi_cfg;
         // force disable auto cs mode
         local_cfg.mode =  (local_cfg.mode & ~VSF_SPI_CS_MODE_MASK) | VSF_SPI_CS_SOFTWARE_MODE;
@@ -151,15 +158,27 @@ static vsf_err_t __spi_init_en_req(vsf_multiplex_spi_t *m_spi_ptr, bool need_rec
             return result;
         } else {
             spi_info_ptr->cfg_spi_ptr = m_spi_ptr;
-        }
-
-        if (__spi_mode_is_auto_cs(m_spi_ptr->spi_cfg.mode)) {
-            spi_info_ptr->cs_mask |= (1 << m_spi_ptr->cs_index);
+            spi_info_ptr->irq_mask = 0;
         }
     }
 
     if (is_trans) {
-        if (spi_info_ptr->cs_mask & (1 << m_spi_ptr->cs_index)) {
+        vsf_spi_irq_mask_t desired_irq_mask = m_spi_ptr->irq_mask | VSF_SPI_MULTIPLEX_INTERNAL_IRQ_MASK;
+        vsf_spi_irq_mask_t to_disable = spi_info_ptr->irq_mask & ~desired_irq_mask;
+        vsf_spi_irq_mask_t to_enable = desired_irq_mask & ~spi_info_ptr->irq_mask;
+        if (to_disable != 0) {
+            vsf_spi_irq_disable(spi, to_disable);
+            spi_info_ptr->irq_mask &= ~to_disable;
+        }
+        if (to_enable != 0) {
+            vsf_spi_irq_enable(spi, to_enable);
+            spi_info_ptr->irq_mask |= to_enable;
+        }
+
+        if (__spi_mode_is_auto_cs(m_spi_ptr->spi_cfg.mode)) {
+            spi_info_ptr->cs_mask &= ~(1 << m_spi_ptr->cs_index);
+            __spi_cs_active(m_spi_ptr);
+        } else if (spi_info_ptr->cs_mask & (1 << m_spi_ptr->cs_index)) {
             spi_info_ptr->cs_mask &= ~(1 << m_spi_ptr->cs_index);
             __spi_cs_active(m_spi_ptr);
         }
@@ -170,6 +189,29 @@ static vsf_err_t __spi_init_en_req(vsf_multiplex_spi_t *m_spi_ptr, bool need_rec
     }
 
     return result;
+}
+
+static bool __spi_queue_remove(vsf_slist_queue_t *queue_ptr, vsf_multiplex_spi_t *target)
+{
+    vsf_multiplex_spi_t *prev = NULL;
+    vsf_multiplex_spi_t *cur = (vsf_multiplex_spi_t *)queue_ptr->head.next;
+    while (cur != NULL) {
+        if (cur == target) {
+            if (prev != NULL) {
+                prev->node.next = cur->node.next;
+            } else {
+                queue_ptr->head.next = cur->node.next;
+            }
+            if ((vsf_multiplex_spi_t *)queue_ptr->tail.next == cur) {
+                queue_ptr->tail.next = (vsf_slist_node_t *)prev;
+            }
+            cur->node.next = NULL;
+            return true;
+        }
+        prev = cur;
+        cur = (vsf_multiplex_spi_t *)cur->node.next;
+    }
+    return false;
 }
 
 static void __spi_start_next(vsf_multiplex_spi_info_t *spi_info_ptr)
@@ -194,21 +236,32 @@ static void __vsf_multiplex_spi_irq_handler(void *target_ptr, vsf_spi_t *spi_ptr
     vsf_multiplex_spi_info_t *spi_info_ptr = m_spi_ptr->spi_info_ptr;
     VSF_HAL_ASSERT(spi_info_ptr != NULL);
 
-    if (irq_mask & VSF_SPI_IRQ_MASK_CPL) {
-        m_spi_ptr->transferred_count = m_spi_ptr->request.count;
-        m_spi_ptr->request.count = 0;
-        m_spi_ptr->request.in_buffer_ptr = NULL;
-        m_spi_ptr->request.out_buffer_ptr = NULL;
-
-        // auto cs is base on manual cs
-        if (__spi_mode_is_auto_cs(m_spi_ptr->spi_cfg.mode)) {
-            __spi_cs_inactive(m_spi_ptr);
-            __spi_start_next(spi_info_ptr);
-        }
-    }
-
     vsf_spi_isr_t *isr_ptr = &m_spi_ptr->spi_cfg.isr;
-    vsf_spi_irq_mask_t real_irq_mask = irq_mask & m_spi_ptr->irq_mask;
+    vsf_spi_irq_mask_t real_irq_mask = 0;
+
+    vsf_protect_t state = vsf_multiplex_spi_protect();
+        vsf_multiplex_spi_t *cur_m_spi_ptr = NULL;
+        vsf_slist_queue_peek(vsf_multiplex_spi_t, node, &spi_info_ptr->list, cur_m_spi_ptr);
+        if ((cur_m_spi_ptr != m_spi_ptr) || (m_spi_ptr->request.count == 0)) {
+            vsf_multiplex_spi_unprotect(state);
+            return;
+        }
+
+        if (irq_mask & VSF_SPI_IRQ_MASK_CPL) {
+            m_spi_ptr->transferred_count = m_spi_ptr->request.count;
+            m_spi_ptr->request.count = 0;
+            m_spi_ptr->request.in_buffer_ptr = NULL;
+            m_spi_ptr->request.out_buffer_ptr = NULL;
+
+            if (__spi_mode_is_auto_cs(m_spi_ptr->spi_cfg.mode)) {
+                __spi_cs_inactive(m_spi_ptr);
+                __spi_start_next(spi_info_ptr);
+            }
+        }
+
+        real_irq_mask = irq_mask & m_spi_ptr->irq_mask;
+    vsf_multiplex_spi_unprotect(state);
+
     if ((real_irq_mask != 0) && (isr_ptr->handler_fn != NULL)) {
         isr_ptr->handler_fn(isr_ptr->target_ptr, (vsf_spi_t *)m_spi_ptr, real_irq_mask);
     }
@@ -300,10 +353,12 @@ void vsf_multiplex_spi_irq_enable(vsf_multiplex_spi_t *m_spi_ptr, vsf_spi_irq_ma
 
     vsf_protect_t state = vsf_multiplex_spi_protect();
         m_spi_ptr->irq_mask |= irq_mask;
-        vsf_spi_irq_mask_t new_irq_mask = ~spi_info_ptr->irq_mask & irq_mask;
-        if (new_irq_mask) {
-            spi_info_ptr->irq_mask |= new_irq_mask;
-            vsf_spi_irq_enable(spi_info_ptr->spi, new_irq_mask);
+        if (spi_info_ptr->cfg_spi_ptr == m_spi_ptr) {
+            vsf_spi_irq_mask_t new_irq_mask = ~spi_info_ptr->irq_mask & irq_mask;
+            if (new_irq_mask) {
+                spi_info_ptr->irq_mask |= new_irq_mask;
+                vsf_spi_irq_enable(spi_info_ptr->spi, new_irq_mask);
+            }
         }
     vsf_multiplex_spi_unprotect(state);
 }
@@ -321,10 +376,12 @@ void vsf_multiplex_spi_irq_disable(vsf_multiplex_spi_t *m_spi_ptr, vsf_spi_irq_m
 
     vsf_protect_t state = vsf_multiplex_spi_protect();
         m_spi_ptr->irq_mask &= ~irq_mask;
-        vsf_spi_irq_mask_t new_irq_mask = spi_info_ptr->irq_mask & irq_mask;
-        if (new_irq_mask) {
-            spi_info_ptr->irq_mask &= ~new_irq_mask;
-            vsf_spi_irq_disable(spi_info_ptr->spi, new_irq_mask);
+        if (spi_info_ptr->cfg_spi_ptr == m_spi_ptr) {
+            vsf_spi_irq_mask_t dis_irq_mask = spi_info_ptr->irq_mask & irq_mask & ~VSF_SPI_MULTIPLEX_INTERNAL_IRQ_MASK;
+            if (dis_irq_mask) {
+                spi_info_ptr->irq_mask &= ~dis_irq_mask;
+                vsf_spi_irq_disable(spi_info_ptr->spi, dis_irq_mask);
+            }
         }
     vsf_multiplex_spi_unprotect(state);
 }
@@ -369,13 +426,20 @@ vsf_err_t vsf_multiplex_spi_cs_inactive(vsf_multiplex_spi_t *m_spi_ptr, uint_fas
     vsf_spi_t *spi = spi_info_ptr->spi;
     VSF_HAL_ASSERT(spi != 0);
 
+    vsf_err_t result = VSF_ERR_NONE;
     vsf_protect_t state = vsf_multiplex_spi_protect();
-        __spi_cs_inactive(m_spi_ptr);
-        spi_info_ptr->cs_mask &= ~(1 << cs_index);
-        __spi_start_next(spi_info_ptr);    // call next if not empty
+        vsf_multiplex_spi_t *cur_m_spi_ptr = NULL;
+        vsf_slist_queue_peek(vsf_multiplex_spi_t, node, &spi_info_ptr->list, cur_m_spi_ptr);
+        if (cur_m_spi_ptr == m_spi_ptr) {
+            spi_info_ptr->cs_mask &= ~(1 << cs_index);
+            __spi_cs_inactive(m_spi_ptr);
+            __spi_start_next(spi_info_ptr);
+        } else {
+            result = VSF_ERR_FAIL;
+        }
     vsf_multiplex_spi_unprotect(state);
 
-    return VSF_ERR_NONE;
+    return result;
 }
 
 
@@ -407,17 +471,20 @@ vsf_err_t vsf_multiplex_spi_request_transfer(vsf_multiplex_spi_t *m_spi_ptr,
     VSF_HAL_ASSERT(spi_info_ptr->en_mask & (1 << m_spi_ptr->cs_index));
 
     VSF_HAL_ASSERT(count > 0);
-    if (m_spi_ptr->request.count != 0) {
-        VSF_HAL_ASSERT(0);  // The last transfer was not completed
-        return VSF_ERR_NONE;
-    }
-
-    m_spi_ptr->request.out_buffer_ptr = out_buffer_ptr;
-    m_spi_ptr->request.in_buffer_ptr  = in_buffer_ptr;
-    m_spi_ptr->request.count          = count;
 
     vsf_err_t result = VSF_ERR_NONE;
     vsf_protect_t state = vsf_multiplex_spi_protect();
+        if (m_spi_ptr->request.count != 0) {
+            vsf_multiplex_spi_unprotect(state);
+            VSF_HAL_ASSERT(0);
+            return VSF_ERR_FAIL;
+        }
+
+        m_spi_ptr->request.out_buffer_ptr = out_buffer_ptr;
+        m_spi_ptr->request.in_buffer_ptr  = in_buffer_ptr;
+        m_spi_ptr->request.count          = count;
+        m_spi_ptr->transferred_count      = 0;
+
         if (!vsf_slist_queue_is_in(vsf_multiplex_spi_t, node, &spi_info_ptr->list, m_spi_ptr)) {
             vsf_slist_queue_enqueue(vsf_multiplex_spi_t, node, &spi_info_ptr->list, m_spi_ptr);
         }
@@ -425,7 +492,7 @@ vsf_err_t vsf_multiplex_spi_request_transfer(vsf_multiplex_spi_t *m_spi_ptr,
         vsf_multiplex_spi_t *cur_m_spi_ptr;
         vsf_slist_queue_peek(vsf_multiplex_spi_t, node, &spi_info_ptr->list, cur_m_spi_ptr);
 
-        bool is_trans = (cur_m_spi_ptr == m_spi_ptr); // is head ?
+        bool is_trans = (cur_m_spi_ptr == m_spi_ptr);
         result = __spi_init_en_req(m_spi_ptr, false, is_trans);
     vsf_multiplex_spi_unprotect(state);
 
@@ -441,13 +508,26 @@ vsf_err_t vsf_multiplex_spi_cancel_transfer(vsf_multiplex_spi_t *m_spi_ptr)
 
     vsf_err_t result = VSF_ERR_NONE;
 
-    if (spi_info_ptr->cfg_spi_ptr == m_spi_ptr) {
-        vsf_protect_t state = vsf_multiplex_spi_protect();
+    vsf_protect_t state = vsf_multiplex_spi_protect();
+        vsf_multiplex_spi_t *cur_m_spi_ptr = NULL;
+        vsf_slist_queue_peek(vsf_multiplex_spi_t, node, &spi_info_ptr->list, cur_m_spi_ptr);
+        if ((cur_m_spi_ptr == m_spi_ptr) && (m_spi_ptr->request.count != 0)) {
             result = vsf_spi_cancel_transfer(spi_info_ptr->spi);
-        vsf_multiplex_spi_unprotect(state);
-    } else {
-        // TODO: remove from list;
-    }
+            if (result == VSF_ERR_NONE) {
+                m_spi_ptr->request.count = 0;
+                m_spi_ptr->request.in_buffer_ptr = NULL;
+                m_spi_ptr->request.out_buffer_ptr = NULL;
+                spi_info_ptr->cs_mask &= ~(1 << m_spi_ptr->cs_index);
+                __spi_cs_inactive(m_spi_ptr);
+                __spi_start_next(spi_info_ptr);
+            }
+        } else if ((cur_m_spi_ptr != m_spi_ptr) && __spi_queue_remove(&spi_info_ptr->list, m_spi_ptr)) {
+            m_spi_ptr->request.count = 0;
+            m_spi_ptr->request.in_buffer_ptr = NULL;
+            m_spi_ptr->request.out_buffer_ptr = NULL;
+            spi_info_ptr->cs_mask &= ~(1 << m_spi_ptr->cs_index);
+        }
+    vsf_multiplex_spi_unprotect(state);
 
     return result;
 }
@@ -466,6 +546,9 @@ vsf_spi_status_t vsf_multiplex_spi_status(vsf_multiplex_spi_t *m_spi_ptr)
         vsf_protect_t state = vsf_multiplex_spi_protect();
             result = vsf_spi_status(spi_info_ptr->spi);
         vsf_multiplex_spi_unprotect(state);
+    } else if (m_spi_ptr->request.count != 0) {
+        // request queued but the shared spi is held by another instance
+        result.is_busy = 1;
     }
 
     return result;

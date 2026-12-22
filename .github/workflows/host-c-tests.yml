@@ -1,0 +1,194 @@
+name: vsf host c tests
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'script/cmake/**'
+      - 'source/**'
+      - 'test/**'
+      - '.github/workflows/host-c-tests.yml'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'script/cmake/**'
+      - 'source/**'
+      - 'test/**'
+      - '.github/workflows/host-c-tests.yml'
+  workflow_dispatch:
+    inputs:
+      module:
+        description: 'Suite module label filter (all, hal, crypto, usb)'
+        required: false
+        default: 'all'
+
+jobs:
+  host-c-asan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [clang, gcc]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang gcc ninja-build cmake
+
+      - name: Build and run host C suites (ASan + UBSan)
+        run: |
+          cmake -S test -B build/asan -G Ninja \
+            -DCMAKE_C_COMPILER="${{ matrix.compiler }}" \
+            -DVSF_HAL_TEST_SANITIZERS=ON
+          cmake --build build/asan -j $(nproc)
+          LABEL_ARGS=(-LE tsan)
+          if [ "${{ inputs.module || 'all' }}" != "all" ]; then
+            LABEL_ARGS+=(-L "${{ inputs.module }}")
+          fi
+          ctest --test-dir build/asan --output-on-failure -j $(nproc) "${LABEL_ARGS[@]}"
+
+  host-c-tsan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang ninja-build cmake
+
+      - name: Build and run multi-threaded TSan suites
+        run: |
+          MOD="${{ inputs.module || 'all' }}"
+          if [ "$MOD" != "all" ] && [ "$MOD" != "hal" ]; then
+            echo "No TSan suites for module=$MOD"
+            exit 0
+          fi
+          cmake -S test -B build/tsan -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DVSF_HAL_TEST_TSAN=ON
+          cmake --build build/tsan --target vsf_tsan_tests -j $(nproc)
+          ctest --test-dir build/tsan --output-on-failure -L tsan -V
+
+  host-c-coverage:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install build tools and llvm-cov
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang llvm ninja-build cmake
+
+      - name: Build and run host C suites with LLVM coverage
+        run: |
+          cmake -S test -B build/cov -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DVSF_HAL_TEST_COVERAGE=ON \
+            -DVSF_TEST_MODULE="${{ inputs.module || 'all' }}" \
+            -DVSF_TEST_JOBS=$(nproc) \
+            -DVSF_COVERAGE_BADGE_JSON="$PWD/build/badges/coverage.json"
+          cmake --build build/cov --target coverage -j $(nproc)
+
+      - name: Publish coverage badge to badges branch (master only)
+        if: github.ref == 'refs/heads/master' && github.event_name == 'push' && hashFiles('build/badges/coverage.json') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/badges_wt
+          if git ls-remote --exit-code --heads origin badges >/dev/null 2>&1; then
+            git fetch origin badges
+            git worktree add /tmp/badges_wt origin/badges
+            git -C /tmp/badges_wt checkout -B badges origin/badges
+          else
+            git worktree add --orphan -b badges /tmp/badges_wt
+          fi
+          cp build/badges/coverage.json /tmp/badges_wt/coverage.json
+          git -C /tmp/badges_wt add coverage.json
+          if ! git -C /tmp/badges_wt diff --cached --quiet; then
+            git -C /tmp/badges_wt commit -m "chore(badges): update coverage badge"
+            git -C /tmp/badges_wt push origin badges
+          fi
+
+  host-c-static-analysis:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install cppcheck and clang-tidy
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang clang-tidy cppcheck ninja-build cmake
+
+      - name: Run cppcheck and clang-tidy via CMake
+        run: |
+          cmake -S test -B build/tidy -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DVSF_TEST_MODULE="${{ inputs.module || 'all' }}"
+          cmake --build build/tidy --target static-analysis
+
+  host-c-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Build and run host C suites (Windows Clang)
+        shell: pwsh
+        run: |
+          cmake -S test -B build/win -G Ninja -DCMAKE_C_COMPILER=clang
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/win -j 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $mod = "${{ inputs.module || 'all' }}"
+          $labelArgs = if ($mod -ne "all") { @("-L", $mod) } else { @() }
+          ctest --test-dir build/win --output-on-failure -j 4 @labelArgs
+          exit $LASTEXITCODE
+
+  cortex-m-qemu:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Set up ARM GNU Toolchain
+        uses: carlosperate/arm-none-eabi-gcc-action@v1.14.1
+        with:
+          release: 'latest'
+
+      - name: Install QEMU and build tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y qemu-system-arm ninja-build cmake
+
+      - name: Build and run Cortex-M QEMU suites
+        run: |
+          MOD="${{ inputs.module || 'all' }}"
+          if [ "$MOD" != "all" ] && [ "$MOD" != "hal" ]; then
+            echo "No Cortex-M QEMU suites for module=$MOD"
+            exit 0
+          fi
+          cmake -S test/module/hal/arch/arm/cortex-m -B build/cm_qemu -G Ninja
+          cmake --build build/cm_qemu -j $(nproc)
+          ctest --test-dir build/cm_qemu --output-on-failure -V

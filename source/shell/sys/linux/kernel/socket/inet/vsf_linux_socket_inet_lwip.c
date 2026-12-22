@@ -24,7 +24,9 @@
 
 #define __VSF_LINUX_FS_CLASS_INHERIT__
 #define __VSF_LINUX_SOCKET_CLASS_INHERIT__
-#define __VSF_LINUX_CLASS_INHERIT__
+// vsf_linux_fd_pend_events reports a signal interruption through trig.sig, a
+// private member of vsf_linux_trigger_t: open the class for implementation
+#define __VSF_LINUX_CLASS_IMPLEMENT
 #define __VSF_FS_CLASS_INHERIT__
 #include "vsf.h"
 
@@ -77,6 +79,10 @@
 #include "lwip/igmp.h"
 #if LWIP_RAW
 #   include "lwip/raw.h"
+#endif
+
+#if MEM_LIBC_MALLOC
+#   error "MEM_LIBC_MALLOC can not be used because it needs linux environment if VSF_USE_LINUX is enabled, and lwip thread is not linux environment"
 #endif
 
 /*============================ MACROS ========================================*/
@@ -1407,14 +1413,29 @@ static ssize_t __vsf_linux_socket_inet_recv(vsf_linux_socket_inet_priv_t *priv, 
     enum netconn_type type = NETCONNTYPE_GROUP(netconn_type(conn));
     u16_t len = 0, pos = 0;
 
+    // the blocking wait MUST go through the linux trigger, never through lwip:
+    //  lwip's blocking netconn_recv waits in the recvmbox, which is a raw thread
+    //  wait where a pending signal handler is dispatched INSIDE an armed sync
+    //  wait(__vsf_thread_check_signal), and any nested PEDA sub-call of the
+    //  handler(eg vk_file_close from printf) then fails to post VSF_EVT_INIT
+    //  (assert in __vsf_thread_call_eda_ex). vsf_linux_trigger_pend delivers the
+    //  handler only after the sync reason and the trigger delink.
+    vsf_linux_trigger_t trig;
+    vsf_linux_trigger_init(&trig);
+
     struct pbuf *pbuf = priv->last.pbuf;
     if (NULL == pbuf) {
         err_t err = ERR_OK;
 
-    recv_next:
+    recv_next: {
+        // never block in lwip: NETCONN_DONTBLOCK makes the fetch return
+        //  ERR_WOULDBLOCK instead of waiting in the recvmbox.
+        //  NOTE linux flags MUST NOT be passed as lwip apiflags, the value
+        //  domains differ(MSG_DONTWAIT is 1 << 6, NETCONN_NOAUTORCVD is 0x08).
+        u8_t apiflags = NETCONN_DONTBLOCK;
         if ((type == NETCONN_UDP) || (type == NETCONN_RAW)) {
             struct netbuf *netbuf;
-            err = netconn_recv_udp_raw_netbuf_flags(conn, &netbuf, flags);
+            err = netconn_recv_udp_raw_netbuf_flags(conn, &netbuf, apiflags);
             if (ERR_OK == err) {
                 if (priv->last.netbuf != NULL) {
                     netbuf_chain(priv->last.netbuf, netbuf);
@@ -1424,7 +1445,7 @@ static ssize_t __vsf_linux_socket_inet_recv(vsf_linux_socket_inet_priv_t *priv, 
             }
         } else if (type == NETCONN_TCP) {
             struct pbuf *pbuf;
-            err = netconn_recv_tcp_pbuf_flags(conn, &pbuf, flags);
+            err = netconn_recv_tcp_pbuf_flags(conn, &pbuf, apiflags);
             if (ERR_OK == err) {
                 if (priv->last.pbuf != NULL) {
                     pbuf_chain(priv->last.pbuf, pbuf);
@@ -1434,16 +1455,44 @@ static ssize_t __vsf_linux_socket_inet_recv(vsf_linux_socket_inet_priv_t *priv, 
             } else if (ERR_CLSD == err) {
                 // remote closed, return 0
                 return 0;
-            } else if (ERR_WOULDBLOCK == err) {
-                errno = EAGAIN;
-            } else {
-                errno = EIO;
             }
         }
 
-        if (err != ERR_OK) {
+        if (ERR_WOULDBLOCK == err) {
+            // nothing queued: wait for POLLIN on the linux trigger. POLLIN is
+            //  maintained by __vsf_linux_socket_inet_lwip_evthandler(rxcnt),
+            //  which keeps counting the data cached in priv->last.
+            if (    !(priv->use_as__vsf_linux_fd_priv_t.flags & O_NONBLOCK)
+                &&  !(flags & MSG_DONTWAIT)) {
+                vsf_timeout_tick_t timeout = -1;
+#if LWIP_SO_RCVTIMEO
+                // SO_RCVTIMEO is in ms, 0 means infinite
+                if (conn->recv_timeout > 0) {
+                    timeout = vsf_systimer_ms_to_tick(conn->recv_timeout);
+                    if (timeout <= 0) {
+                        timeout = 1;
+                    }
+                }
+#endif
+                if (vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, vsf_protect_sched(), timeout)) {
+                    goto recv_next;
+                }
+#if VSF_LINUX_CFG_SUPPORT_SIG == ENABLED
+                if (trig.sig != 0) {
+                    // the handler has already been delivered by
+                    //  vsf_linux_trigger_pend, errno is EINTR
+                    return 0 == len ? -1 : len;
+                }
+#endif
+            }
+            errno = EAGAIN;
+            return 0 == len ? -1 : len;
+        } else if (err != ERR_OK) {
+            errno = EIO;
             return 0 == len ? -1 : len;
         }
+    }
+
         LOCK_TCPIP_CORE();
             conn->callback(conn, NETCONN_EVT_RCVPLUS, 0);
         UNLOCK_TCPIP_CORE();
@@ -1565,33 +1614,31 @@ static void __vsf_linux_socket_inet_lwip_evthandler(struct netconn *conn, enum n
     }
 
     vsf_linux_fd_t *sfd = __vsf_linux_socket_inet_fd_decode(conn->socket);
-    if (NULL == sfd) {
+    if ((NULL == sfd) || (NULL == sfd->priv)) {
         return;
     }
 
     vsf_linux_socket_inet_priv_t *priv = (vsf_linux_socket_inet_priv_t *)sfd->priv;
-    if (sfd != NULL) {
-        switch (evt) {
-        case NETCONN_EVT_RCVPLUS:
-            if (0 == priv->rxcnt++) {
-                vsf_linux_fd_set_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, vsf_protect_sched());
-            }
-            break;
-        case NETCONN_EVT_RCVMINUS:
-            if (0 == --priv->rxcnt) {
-                vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, vsf_protect_sched());
-            }
-            break;
-        case NETCONN_EVT_SENDPLUS:
-            vsf_linux_fd_set_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, vsf_protect_sched());
-            break;
-        case NETCONN_EVT_SENDMINUS:
-            vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, vsf_protect_sched());
-            break;
-        case NETCONN_EVT_ERROR:
-            // TODO: issue POLLERR?
-            break;
+    switch (evt) {
+    case NETCONN_EVT_RCVPLUS:
+        if (0 == priv->rxcnt++) {
+            vsf_linux_fd_set_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, vsf_protect_sched());
         }
+        break;
+    case NETCONN_EVT_RCVMINUS:
+        if (0 == --priv->rxcnt) {
+            vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, vsf_protect_sched());
+        }
+        break;
+    case NETCONN_EVT_SENDPLUS:
+        vsf_linux_fd_set_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, vsf_protect_sched());
+        break;
+    case NETCONN_EVT_SENDMINUS:
+        vsf_linux_fd_clear_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, vsf_protect_sched());
+        break;
+    case NETCONN_EVT_ERROR:
+        // TODO: issue POLLERR?
+        break;
     }
 }
 
@@ -1827,8 +1874,12 @@ static int __vsf_linux_socket_inet_close(vsf_linux_fd_t *sfd)
         }
     }
 
-    __vsf_linux_socket_inet_fd_release(conn->socket);
-    conn->socket = 0;
+    int socket_slot;
+    LOCK_TCPIP_CORE();
+        socket_slot = conn->socket;
+        conn->socket = 0;
+        __vsf_linux_socket_inet_fd_release(socket_slot);
+    UNLOCK_TCPIP_CORE();
     if (ERR_OK != netconn_prepare_delete(conn)) {
         return -1;
     }
@@ -2042,7 +2093,7 @@ again:
     orig = vsf_protect_sched();
     if (vsf_slist_queue_is_empty(&priv->msg_list)) {
         if (is_block) {
-            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig)) {
+            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig, -1)) {
                 // triggered by signal
                 return -1;
             }

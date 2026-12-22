@@ -1,0 +1,100 @@
+name: vsf spec quint smoke
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'source/hal/**'
+      - 'source/component/av/audio/**'
+      - 'test/spec/**'
+      - 'test/module/hal/common_regression/**'
+      - '.github/workflows/spec-quint-smoke.yml'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'source/hal/**'
+      - 'source/component/av/audio/**'
+      - 'test/spec/**'
+      - 'test/module/hal/common_regression/**'
+      - '.github/workflows/spec-quint-smoke.yml'
+  workflow_dispatch:
+
+jobs:
+  quint-smoke-and-replay:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install C build tools (for ITF C replay)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang ninja-build cmake
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '20'
+
+      - name: Set up Java 21 (for TLC)
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint@0.35.0
+
+      - name: Typecheck all Quint specs under test/spec/quint/
+        run: |
+          set -e
+          count=0
+          for f in $(find test/spec/quint -name '*.qnt' | sort); do
+            echo "Typechecking $f"
+            quint typecheck "$f"
+            count=$((count + 1))
+          done
+          echo "Typechecked $count Quint spec files successfully."
+
+      - name: Validate spec manifests
+        run: |
+          for m in test/spec/manifests/*.yml; do
+            echo "Validating $m"
+            python3 test/spec/scripts/spec_regress.py "$m" --repo-root . --list > /dev/null
+          done
+          for domain in hal component utilities service kernel shell; do
+            python3 test/spec/scripts/spec_regress.py "test/spec/manifests/${domain}.yml" \
+              --repo-root . \
+              --only-file "test/spec/manifests/${domain}_smoke.txt" \
+              --list > /dev/null
+          done
+
+      - name: Run PR TLC smoke (positive + representative mutations)
+        run: |
+          for domain in hal component utilities service kernel shell; do
+            python3 test/spec/scripts/spec_regress.py "test/spec/manifests/${domain}.yml" \
+              --repo-root . \
+              --log-dir "build/spec_regress_${domain}_logs" \
+              --timeout 180 \
+              --only-file "test/spec/manifests/${domain}_smoke.txt"
+          done
+
+      - name: Build C driver ITF replay harness (ASan + UBSan)
+        run: |
+          cmake -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DVSF_HAL_TEST_SANITIZERS=ON \
+            -S test/spec/diff/hal \
+            -B build/itf_replay
+          cmake --build build/itf_replay --target vsf_mrequest_i2c_itf_replay -j $(nproc)
+
+      - name: Replay Quint ITF traces against real C driver
+        run: |
+          python3 test/spec/scripts/itf_replay.py \
+            --spec test/spec/quint/hal/i2c/mrequest_i2c.qnt \
+            --main mrequest_i2c_fixed \
+            --replay-bin build/itf_replay/vsf_mrequest_i2c_itf_replay \
+            --traces 10 \
+            --max-steps 80

@@ -30,6 +30,7 @@
 #include "./input/vsf_input.h"
 #include "./usb/vsf_usb.h"
 #include "./tcpip/vsf_tcpip.h"
+#include "./wifi/vsf_wifi.h"
 #include "./ui/vsf_ui.h"
 #include "./debugger/vsf_debugger.h"
 #include "./misc/vsf_component_misc.h"

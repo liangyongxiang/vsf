@@ -260,12 +260,42 @@ int pthread_once(pthread_once_t *once_control, void (*init_routine)(void))
 
 int pthread_setschedparam(pthread_t thread, int policy, const struct sched_param *param)
 {
+#if VSF_KERNEL_CFG_SUPPORT_DYNAMIC_PRIOTIRY == ENABLED
+    if ((policy != SCHED_OTHER) || (param == NULL)
+            || (param->sched_priority < VSF_LINUX_CFG_PRIO_LOWEST)
+            || (param->sched_priority > VSF_LINUX_CFG_PRIO_HIGHEST)) {
+        return EINVAL;
+    }
+    vsf_linux_thread_t *linux_thread = vsf_linux_get_thread(-1, thread);
+    if (linux_thread == NULL) {
+        return ESRCH;
+    }
+    __vsf_eda_set_base_priority(&linux_thread->use_as__vsf_eda_t,
+        (vsf_prio_t)param->sched_priority);
     return 0;
+#else
+    return ENOTSUP;
+#endif
 }
 
 int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *param)
 {
-    return -1;
+#if VSF_KERNEL_CFG_SUPPORT_DYNAMIC_PRIOTIRY == ENABLED
+    if (param == NULL) {
+        return EINVAL;
+    }
+    vsf_linux_thread_t *linux_thread = vsf_linux_get_thread(-1, thread);
+    if (linux_thread == NULL) {
+        return ESRCH;
+    }
+    if (policy != NULL) {
+        *policy = SCHED_OTHER;
+    }
+    param->sched_priority = linux_thread->priority;
+    return 0;
+#else
+    return ENOTSUP;
+#endif
 }
 
 void pthread_cleanup_push(void (*routine)(void *), void *arg)
@@ -1162,6 +1192,7 @@ int pthread_getcpuclockid(pthread_t thread, clockid_t* clockid)
 #if VSF_LINUX_APPLET_USE_PTHREAD == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_pthread_vplt_t vsf_linux_pthread_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_pthread_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libpthread, vsf_linux_pthread_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(pthread_key_create),
     VSF_APPLET_VPLT_ENTRY_FUNC(pthread_key_delete),

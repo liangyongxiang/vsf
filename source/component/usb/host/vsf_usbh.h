@@ -287,7 +287,7 @@ typedef union vk_usbh_pipe_flag_t {
         uint32_t size               : 11;
         uint32_t endpoint           : 4;
         uint32_t type               : 2;
-        uint32_t speed              : 2;
+        uint32_t speed              : 3;
         uint32_t address            : 7;
         uint32_t dir_in1out0        : 1;
         uint32_t toggle             : 1;
@@ -493,7 +493,7 @@ vsf_class(vk_usbh_dev_t) {
 
         uint8_t devnum;
         uint8_t num_of_ifs;
-        uint8_t speed       : 2;
+        uint8_t speed       : 3;
         uint8_t cur_config  : 5;
         uint8_t is_ep0_rdy  : 1;
         uint8_t maxchild    : 4;
@@ -549,6 +549,10 @@ vsf_class(vk_usbh_t) {
 // APIs to be called by user
 extern vsf_err_t vk_usbh_init(vk_usbh_t *usbh);
 extern vsf_err_t vk_usbh_fini(vk_usbh_t *usbh);
+// NOTE: class drivers are probed in REVERSE registration order - the core
+//  walks class_list LIFO(vk_usbh_register_class prepends). register the
+//  fallback/wildcard drivers FIRST so they are matched LAST, the specific
+//  drivers LAST so they are matched FIRST(see usrapp_usbh_common.c)
 extern void vk_usbh_register_class(vk_usbh_t *usbh, vk_usbh_class_t *c);
 extern void vk_usbh_unregister_class(vk_usbh_t *usbh, vk_usbh_class_t *c);
 
@@ -658,6 +662,15 @@ extern usb_endpoint_desc_t * vk_usbh_get_next_ep_descriptor(
 #   if VSF_USBH_USE_ECM == ENABLED || VSF_USBH_USE_NCM == ENABLED
 #       include "./class/CDC/vsf_usbh_CDCECM.h"
 #   endif
+#endif
+#if VSF_USBH_USE_RT2X00 == ENABLED
+#   include "./class/rt2x00/vsf_usbh_wifi_rt2x00.h"
+#endif
+#if VSF_USBH_USE_MT76 == ENABLED
+#   include "./class/mt76/vsf_usbh_wifi_mt76.h"
+#endif
+#if VSF_USBH_USE_AIC8800D == ENABLED
+#   include "./class/aic8800d/vsf_usbh_wifi_aic8800d.h"
 #endif
 #if VSF_USBH_USE_BTHCI == ENABLED
 #   include "./class/BTHCI/vsf_usbh_BTHCI.h"

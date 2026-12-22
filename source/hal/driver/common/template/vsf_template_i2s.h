@@ -32,6 +32,9 @@ extern "C" {
 /**
  * \~english
  * @brief Enable multi-class support by default for maximum availability..
+ * @note May be called while transfers are in progress; poll until fsm_rt_cpl is returned.
+ *       Once fsm_rt_cpl is returned, ongoing transfers are aborted without completion callbacks
+ *       and transfer buffers may be safely released.
  * \~chinese
  * @brief 默认启用多类支持，以获得最大可用性。
  */
@@ -200,6 +203,7 @@ extern "C" {
  */
 #define VSF_I2S_APIS(__prefix_name)                                                                                                                         \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            i2s, init,          VSF_MCONNECT(__prefix_name, _t) *i2s_ptr, vsf_i2s_cfg_t *cfg_ptr)   \
+    __VSF_HAL_TEMPLATE_API(__prefix_name, void,                 i2s, fini,          VSF_MCONNECT(__prefix_name, _t) *i2s_ptr)                           \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            i2s, get_configuration, VSF_MCONNECT(__prefix_name, _t) *i2s_ptr, vsf_i2s_cfg_t *cfg_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            i2s, tx_init,       VSF_MCONNECT(__prefix_name, _t) *i2s_ptr, vsf_i2s_cfg_t *cfg_ptr)   \
     __VSF_HAL_TEMPLATE_API(__prefix_name, void,                 i2s, tx_fini,       VSF_MCONNECT(__prefix_name, _t) *i2s_ptr)                           \
@@ -241,21 +245,21 @@ typedef enum vsf_i2s_mode_t {
 #endif
 
 enum {
-    VSF_I2S_MODE_COUNT              = 0,
+    VSF_I2S_MODE_COUNT              = 2,
     VSF_I2S_MODE_MASK               = VSF_I2S_MODE_MASTER   |
                                       VSF_I2S_MODE_SLAVE,
 
-    VSF_I2S_DATA_BITLEN_COUNT       = 0,
+    VSF_I2S_DATA_BITLEN_COUNT       = 3,
     VSF_I2S_DATA_BITLEN_MASK        = VSF_I2S_DATA_BITLEN_16 |
                                       VSF_I2S_DATA_BITLEN_24 |
                                       VSF_I2S_DATA_BITLEN_32,
 
-    VSF_I2S_FRAME_BITLEN_COUNT      = 0,
+    VSF_I2S_FRAME_BITLEN_COUNT      = 3,
     VSF_I2S_FRAME_BITLEN_MASK       = VSF_I2S_FRAME_BITLEN_16 |
                                       VSF_I2S_FRAME_BITLEN_24 |
                                       VSF_I2S_FRAME_BITLEN_32,
 
-    VSF_I2S_STANDARD_COUNT          = 0,
+    VSF_I2S_STANDARD_COUNT          = 3,
     VSF_I2S_STANDARD_MASK           = VSF_I2S_STANDARD_PHILIPS  |
                                       VSF_I2S_STANDARD_MSB      |
                                       VSF_I2S_STANDARD_LSB,
@@ -602,6 +606,8 @@ extern fsm_rt_t vsf_i2s_enable(vsf_i2s_t *i2s_ptr);
  @brief 禁用 i2s 实例
  @param[in] i2s_ptr: 指向结构体 @ref vsf_i2s_t 的指针
  @return fsm_rt_t: 如果禁用成功，返回 fsm_rt_cpl, 未完成初始化返回 fsm_rt_onging
+ * @note 允许在传输进行中调用；返回 fsm_rt_on_going 时需继续调用直至返回 fsm_rt_cpl。
+ *       返回 fsm_rt_cpl 后，在途传输已中止且不触发完成回调，缓冲区可安全释放。
  */
 extern fsm_rt_t vsf_i2s_disable(vsf_i2s_t *i2s_ptr);
 
@@ -682,6 +688,7 @@ extern vsf_err_t vsf_i2s_ctrl(vsf_i2s_t *i2s_ptr, vsf_i2s_ctrl_t ctrl, void *par
 #if VSF_I2S_CFG_FUNCTION_RENAME == ENABLED
 #   define __vsf_i2s_t                      VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_t)
 #   define vsf_i2s_init(__i2s, ...)         VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_init)             ((__vsf_i2s_t *)(__i2s), ##__VA_ARGS__)
+#   define vsf_i2s_fini(__i2s)              VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_fini)             ((__vsf_i2s_t *)(__i2s))
 #   define vsf_i2s_get_configuration(__i2s, ...) VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_get_configuration) ((__vsf_i2s_t *)(__i2s), ##__VA_ARGS__)
 #   define vsf_i2s_enable(__i2s)            VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_enable)           ((__vsf_i2s_t *)(__i2s))
 #   define vsf_i2s_disable(__i2s)           VSF_MCONNECT(VSF_I2S_CFG_PREFIX, _i2s_disable)          ((__vsf_i2s_t *)(__i2s))

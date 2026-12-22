@@ -110,7 +110,12 @@ static const uint8_t __vk_usbh_rh_config_descriptor[] = {
     0x81,       /*  __u8  ep_bEndpointAddress; IN Endpoint 1 */
     0x03,       /*  __u8  ep_bmAttributes; Interrupt */
     (15 + 1 + 7) / 8, 0x00, /*  __le16 ep_wMaxPacketSize; 1 + (MAX_ROOT_PORTS / 8) */
-    0xff        /*  __u8  ep_bInterval; (255ms -- usb 2.0 spec) */
+    /* bInterval must stay within the [1, 16] legal domain that
+     * __vk_usbh_get_pipe enforces for high-speed interrupt endpoints;
+     * the linux kernel carries 0xff here but never parses its own root
+     * hub descriptor, here every descriptor goes through the same pipe
+     * setup so an out-of-domain value takes the host down */
+    16          /*  __u8  ep_bInterval; */
 };
 #endif
 
@@ -152,9 +157,9 @@ uint32_t __vk_usbh_get_pipe_value(vk_usbh_dev_t *dev,
     return         1|   (size << 1)                         /* 11-bit size */
                     |   ((endpoint & 0xF) << 12)            /* 4-bit endpoint */
                     |   (type << 16)                        /* 2-bit type */
-                    |   (dev->speed << 18)                  /* 2-bit speed */
-                    |   (dev->devnum << 20)                 /* 7-bit address */
-                    |   ((endpoint & USB_DIR_MASK) << 20);  /* 1-bit direction */
+                    |   (dev->speed << 18)                  /* 3-bit speed */
+                    |   (dev->devnum << 21)                 /* 7-bit address */
+                    |   (((endpoint >> 7) & 1) << 28);      /* 1-bit direction */
 }
 
 vk_usbh_pipe_t __vk_usbh_get_pipe(vk_usbh_dev_t *dev,
@@ -310,6 +315,9 @@ vk_usbh_dev_t * vk_usbh_new_device(vk_usbh_t *usbh, enum usb_device_speed_t spee
     if (dev_new != NULL) {
         dev_new->speed = speed;
         vsf_trace_info("usbh: new %s speed device connected" VSF_TRACE_CFG_LINEEND,
+                        USB_SPEED_SUPER_PLUS == speed ? "super-plus" :
+                        USB_SPEED_SUPER == speed ? "super" :
+                        USB_SPEED_WIRELESS == speed ? "wireless" :
                         USB_SPEED_HIGH == speed ? "high" :
                         USB_SPEED_FULL == speed ? "full" :
                         USB_SPEED_LOW == speed ? "low" : "unknown");
@@ -473,9 +481,17 @@ void vk_usbh_urb_set_buffer(vk_usbh_urb_t *urb, void *buffer,
 {
     VSF_USB_ASSERT((urb != NULL) && !urb->pipe.is_pipe);
     vk_usbh_hcd_urb_t *urb_hcd = urb->urb_hcd;
-    vk_usbh_urb_free_buffer(urb);
-    urb_hcd->buffer = buffer;
-    urb_hcd->transfer_length = size;
+    if (NULL == buffer) {
+        // resize-in-place: keep the attached buffer(and its deleter, if any),
+        // update transfer_length only. for pre-allocated URB buffers that are
+        // reused across submissions.
+        VSF_USB_ASSERT(urb_hcd->buffer != NULL);
+        urb_hcd->transfer_length = size;
+    } else {
+        vk_usbh_urb_free_buffer(urb);
+        urb_hcd->buffer = buffer;
+        urb_hcd->transfer_length = size;
+    }
 }
 
 int_fast16_t vk_usbh_urb_get_status(vk_usbh_urb_t *urb)
@@ -784,8 +800,10 @@ static vk_usbh_urb_t * __vk_usbh_control_msg_common(vk_usbh_t *usbh, vk_usbh_dev
         dev->is_ep0_rdy = true;
     }
 
+    uint_fast32_t buffer_size = urb_hcd->buffer ? urb_hcd->transfer_length : 0;
     urb_hcd->transfer_length = req->wLength;
-    if (    !urb_hcd->buffer && (req->wLength > 0)
+    if (    (req->wLength > 0)
+        &&  ((urb_hcd->buffer == NULL) || (req->wLength > buffer_size))
         &&  !vk_usbh_urb_alloc_buffer(urb, req->wLength)) {
         return NULL;
     }
@@ -1285,6 +1303,7 @@ static void __vk_usbh_probe_evthandler(vsf_eda_t *eda, vsf_evt_t evt)
 
 parse_failed:
     if (dev != NULL) {
+        __vsf_eda_crit_npb_leave(&dev->ep0.crit);
         __vk_usbh_clean_device(usbh, dev);
     }
 parse_ok:

@@ -53,7 +53,7 @@ const vk_disp_fb_drv_t vsf_disp_hw_fb_drv = {
         .config     = (vsf_err_t (*)(void *, int, uint16_t, uint16_t, uint16_t, uint16_t, int, uint_fast8_t, uint32_t, void *))vsf_hw_fb_layer_config,
         .enable     = (vsf_err_t (*)(void *, int))vsf_hw_fb_layer_enable,
         .disable    = (vsf_err_t (*)(void *, int))vsf_hw_fb_layer_disable,
-        .present    = (vsf_err_t (*)(void *, int, void *))vsf_hw_fb_layer_present,
+        .present    = (vsf_err_t (*)(void *, int, void *, vk_disp_fb_present_done_t, void *))vsf_hw_fb_layer_present,
     },
 };
 
@@ -62,7 +62,7 @@ const vk_disp_fb_drv_t vsf_disp_hw_fb_layer_drv = {
         .config     = (vsf_err_t (*)(void *, int, uint16_t, uint16_t, uint16_t, uint16_t, int, uint_fast8_t, uint32_t, void *))vsf_hw_fb_layer_config,
         .enable     = (vsf_err_t (*)(void *, int))vsf_hw_fb_layer_enable,
         .disable    = (vsf_err_t (*)(void *, int))vsf_hw_fb_layer_disable,
-        .present    = (vsf_err_t (*)(void *, int, void *))vsf_hw_fb_layer_present,
+        .present    = (vsf_err_t (*)(void *, int, void *, vk_disp_fb_present_done_t, void *))vsf_hw_fb_layer_present,
     },
 };
 
@@ -70,7 +70,7 @@ const vk_disp_fb_drv_t vsf_disp_hw_fb_layer_drv = {
 /*============================ PROTOTYPES ====================================*/
 /*============================ IMPLEMENTATION ================================*/
 
-int_fast8_t vsf_hw_fb_init(vsf_hw_fb_t *fb)
+vsf_err_t vsf_hw_fb_init(vsf_hw_fb_t *fb)
 {
     vsf_hw_fb_timing_rgb_t *timing = &fb->timing.rgb;
 
@@ -98,7 +98,7 @@ int_fast8_t vsf_hw_fb_init(vsf_hw_fb_t *fb)
         }
     }
     if (!done) {
-        return -1;
+        return VSF_ERR_FAIL;
     }
 
     vsf_hw_peripheral_enable(VSF_HW_EN_TLI);
@@ -134,7 +134,7 @@ int_fast8_t vsf_hw_fb_init(vsf_hw_fb_t *fb)
     TLI_BGC = timing->bgcolor.b | (timing->bgcolor.g << 8) | (timing->bgcolor.r << 16);
     TLI_CTL &= ~(TLI_CTL_HPPS | TLI_CTL_VPPS | TLI_CTL_DEPS | TLI_CTL_CLKPS);
     TLI_CTL |= timing->polarity;
-    return 2;
+    return VSF_ERR_NONE;
 }
 
 vsf_err_t vsf_hw_fb_fini(vsf_hw_fb_t *fb)
@@ -218,8 +218,11 @@ vsf_err_t vsf_hw_fb_layer_disable(vsf_hw_fb_t *fb, int layer)
     return VSF_ERR_NONE;
 }
 
-vsf_err_t vsf_hw_fb_layer_present(vsf_hw_fb_t *fb, int layer, void *pixel_buffer)
+vsf_err_t vsf_hw_fb_layer_present(vsf_hw_fb_t *fb, int layer, void *pixel_buffer,
+        vsf_hw_fb_present_done_t on_done, void *param)
 {
+    (void)on_done;
+    (void)param;
     VSF_HAL_ASSERT((fb != NULL) && (layer < 2));
     layer = 0 == layer ? LAYER0 : LAYER1;
     // frame buffer MUST be 8-byte aligned

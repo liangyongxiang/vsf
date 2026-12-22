@@ -219,6 +219,7 @@ struct signal_timespec {
 #if VSF_LINUX_APPLET_USE_SIGNAL == ENABLED
 typedef struct vsf_linux_signal_vplt_t {
     vsf_vplt_info_t info;
+    VSF_APPLET_VPLT_ENTRY_MOD_DEF(libsignal);
 
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(kill);
     VSF_APPLET_VPLT_ENTRY_FUNC_DEF(sigprocmask);
@@ -292,6 +293,7 @@ VSF_LINUX_APPLET_SIGNAL_IMP(sigsuspend, int, const sigset_t *set) {
 
 #else       // __VSF_APPLET__ && VSF_LINUX_APPLET_USE_SIGNAL
 
+// kill in VSF linux can not terminate a process, to do so a process MUST register a signal handler and do cleanup and exit itself.
 int kill(pid_t pid, int sig);
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 sighandler_t signal(int signum, sighandler_t handler);

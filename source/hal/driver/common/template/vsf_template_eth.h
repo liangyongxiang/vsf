@@ -32,6 +32,9 @@ extern "C" {
 /**
  * \~english
  * @brief Enable multi-class support by default for maximum availability.
+ * @note May be called while transfers are in progress; poll until FSM_RT_CPL is returned.
+ *       Once FSM_RT_CPL is returned, ongoing transfers are aborted without completion callbacks
+ *       and transfer buffers may be safely released.
  *
  * \~chinese
  * @brief 默认启用多类支持，以获得最大可用性。
@@ -329,8 +332,8 @@ extern "C" {
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_eth_irq_mask_t,   eth, irq_clear,              VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_irq_mask_t irq_mask) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, send_request,           VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_send_buf_desc_t *buf_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, recv_request,           VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_recv_buf_desc_t *buf_ptr) \
-    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, send_sg_request,        VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_send_sg_buf_desc_t *buf_ptr, uint32_t sg_count) \
-    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, recv_sg_request,        VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_recv_sg_buf_desc_t *buf_ptr, uint32_t sg_count) \
+    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, send_sg_request,        VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_send_sg_buf_desc_t *sg_buf_ptr, uint32_t sg_count) \
+    __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, recv_sg_request,        VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_recv_sg_buf_desc_t *sg_buf_ptr, uint32_t sg_count) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_err_t,            eth, ctrl,                   VSF_MCONNECT(__prefix_name, _t) *eth_ptr, vsf_eth_ctrl_t ctrl, void *param) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_eth_status_t,     eth, status,                 VSF_MCONNECT(__prefix_name, _t) *eth_ptr) \
     __VSF_HAL_TEMPLATE_API(__prefix_name, vsf_eth_capability_t, eth, capability,             VSF_MCONNECT(__prefix_name, _t) *eth_ptr) \
@@ -593,6 +596,7 @@ enum {
                          | VSF_ETH_IRQ_MASK_TX_COMPLETE
                          | VSF_ETH_IRQ_MASK_SG_RX_AVAILABLE
                          | VSF_ETH_IRQ_MASK_SG_TX_COMPLETE
+                         | VSF_ETH_IRQ_MASK_PHY_LINK_CHANGE
                          | VSF_ETH_IRQ_MASK_ERROR,
 #endif
 };
@@ -871,6 +875,8 @@ extern fsm_rt_t vsf_eth_enable(vsf_eth_t *eth_ptr);
  * @brief 禁用一个 ETH 实例
  * @param[in] eth_ptr: 指向结构体 @ref vsf_eth_t 的指针
  * @return fsm_rt_t: 如果 ETH 实例已禁用返回 FSM_RT_CPL，如果 ETH 实例正在禁用过程中返回 fsm_rt_on_going
+ * @note 允许在传输进行中调用；返回 fsm_rt_on_going 时需继续调用直至返回 FSM_RT_CPL。
+ *       返回 FSM_RT_CPL 后，在途传输已中止且不触发完成回调，缓冲区可安全释放。
  */
 extern fsm_rt_t vsf_eth_disable(vsf_eth_t *eth_ptr);
 
@@ -962,7 +968,11 @@ extern vsf_eth_capability_t vsf_eth_capability(vsf_eth_t *eth_ptr);
  * @brief Send a buffer over ETH instance.
  * @param[in] eth_ptr: a pointer to structure @ref vsf_eth_t
  * @param[in] buf_ptr: pointer to the buffer to be sent, refer to @ref vsf_eth_send_buf_desc_t
- * @return vsf_err_t: VSF_ERR_NONE if buffer was sent successfully, or a negative error code
+ * @return vsf_err_t: VSF_ERR_NONE if the send request was successfully submitted, or a negative error code
+ * @note This is an asynchronous API. It only submits the send request and returns immediately;
+ *      a VSF_ERR_NONE return means the request was accepted, NOT that the frame has been
+ *      transmitted. Completion is signaled through the ISR callback registered in cfg.isr
+ *      via VSF_ETH_IRQ_MASK_TX_COMPLETE.
  * @note If the capability is_send_buf_releasable_immediately is false,
  *      the buffer should remain valid until the transmission complete interrupt is received
  *
@@ -970,7 +980,9 @@ extern vsf_eth_capability_t vsf_eth_capability(vsf_eth_t *eth_ptr);
  * @brief 通过 ETH 实例发送一个缓冲区
  * @param[in] eth_ptr: 指向结构体 @ref vsf_eth_t 的指针
  * @param[in] buf_ptr: 指向要发送的缓冲区的指针，参考 @ref vsf_eth_send_buf_desc_t
- * @return vsf_err_t: 如果缓冲区成功发送返回 VSF_ERR_NONE，失败返回负数
+ * @return vsf_err_t: 如果发送请求成功提交返回 VSF_ERR_NONE，失败返回负数
+ * @note 这是一个异步 API。它仅提交发送请求后立即返回；返回 VSF_ERR_NONE 只表示请求已被接受，
+ *      并不代表帧已经发送完成。完成通过在 cfg.isr 中注册的回调经 VSF_ETH_IRQ_MASK_TX_COMPLETE 中断通知。
  * @note 如果 capability 的 is_send_buf_releasable_immediately 为 false， 在接收到发送完整中断之前，缓冲区应该保持有效
  * @note 如果 buf_ptr 的 payload 为 NULL，len 不为零，驱动如果可以支持对应大小的 buf，就返回 VSF_ERR_NONE，否则返回 VSF_ERR_INVALID_PARAMETER
  */
@@ -980,20 +992,26 @@ extern vsf_err_t vsf_eth_send_request(vsf_eth_t *eth_ptr, vsf_eth_send_buf_desc_
  * \~english
  * @brief Send a scatter-gather buffer over ETH instance.
  * @param[in] eth_ptr: a pointer to structure @ref vsf_eth_t
- * @param[in] sg_ptr: pointer to the scatter-gather buffer array to be sent
+ * @param[in] sg_buf_ptr: pointer to the scatter-gather buffer array to be sent
  * @param[in] sg_count: number of scatter-gather buffer elements in the array
- * @return vsf_err_t: VSF_ERR_NONE if buffer was sent successfully, or a negative error code
+ * @return vsf_err_t: VSF_ERR_NONE if the send request was successfully submitted, or a negative error code
+ * @note This is an asynchronous API. It only submits the send request and returns immediately;
+ *      a VSF_ERR_NONE return means the request was accepted, NOT that the frame has been
+ *      transmitted. Completion is signaled through the ISR callback registered in cfg.isr
+ *      via VSF_ETH_IRQ_MASK_SG_TX_COMPLETE.
  * @note The buffers should remain valid until the transmission complete interrupt is received
  *
  * \~chinese
  * @brief 通过 ETH 实例发送一个分散聚集的缓冲区
  * @param[in] eth_ptr: 指向结构体 @ref vsf_eth_t 的指针
- * @param[in] sg_ptr: 指向要发送的分散聚集的缓冲区数组的指针
+ * @param[in] sg_buf_ptr: 指向要发送的分散聚集的缓冲区数组的指针
  * @param[in] sg_count: 分散聚集的缓冲区数组中的元素数量
- * @return vsf_err_t: 如果缓冲区成功发送返回 VSF_ERR_NONE，失败返回负数
+ * @return vsf_err_t: 如果发送请求成功提交返回 VSF_ERR_NONE，失败返回负数
+ * @note 这是一个异步 API。它仅提交发送请求后立即返回；返回 VSF_ERR_NONE 只表示请求已被接受，
+ *      并不代表帧已经发送完成。完成通过在 cfg.isr 中注册的回调经 VSF_ETH_IRQ_MASK_SG_TX_COMPLETE 中断通知。
  * @note 在接收到发送完成中断之前，缓冲区应该保持有效
  */
-extern vsf_err_t vsf_eth_send_sg_request(vsf_eth_t *eth_ptr, vsf_eth_send_sg_buf_desc_t *sg_ptr, uint32_t sg_count);
+extern vsf_err_t vsf_eth_send_sg_request(vsf_eth_t *eth_ptr, vsf_eth_send_sg_buf_desc_t *sg_buf_ptr, uint32_t sg_count);
 
 
 /**
@@ -1001,14 +1019,21 @@ extern vsf_err_t vsf_eth_send_sg_request(vsf_eth_t *eth_ptr, vsf_eth_send_sg_buf
  * @brief Receive a buffer from ETH instance.
  * @param[in] eth_ptr: a pointer to structure @ref vsf_eth_t
  * @param[out] buf_ptr: pointer to the buffer to store received data, refer to @ref vsf_eth_recv_buf_desc_t
- * @return vsf_err_t: VSF_ERR_NONE if buffer was received successfully, or a negative error code
+ * @return vsf_err_t: VSF_ERR_NONE if data was received successfully, or a negative error code
+ * @note This is an asynchronous receive API. Incoming frames are signaled through the ISR
+ *      callback registered in cfg.isr via VSF_ETH_IRQ_MASK_RX_AVAILABLE; this API is
+ *      typically called after that notification (or when status.is_rx_available is 1) to
+ *      fetch the data, and returns VSF_ERR_NOT_READY if none is available.
  * @note The buffer must be pre-allocated with sufficient size to hold received data
  *
  * \~chinese
  * @brief 从 ETH 实例接收一个缓冲区
  * @param[in] eth_ptr: 指向结构体 @ref vsf_eth_t 的指针
  * @param[out] buf_ptr: 指向用于存储接收数据的缓冲区的指针，参考 @ref vsf_eth_recv_buf_desc_t
- * @return vsf_err_t: 如果缓冲区成功接收返回 VSF_ERR_NONE，失败返回负数
+ * @return vsf_err_t: 如果数据成功接收返回 VSF_ERR_NONE，失败返回负数
+ * @note 这是一个异步接收 API。到达的帧通过在 cfg.isr 中注册的回调经 VSF_ETH_IRQ_MASK_RX_AVAILABLE
+ *      中断通知；通常在收到该通知后（或 status.is_rx_available 为 1 时）调用本 API 取出数据，
+ *      若无可用数据则返回 VSF_ERR_NOT_READY。
  * @note 必须预先分配具有足够大小的缓冲区以存储接收到的数据
  * @note 如果 buf_ptr 的 payload 为 NULL，驱动将修改 len 返回可以读取的数据的长度
  * @note 如果 status 的 is_rx_available 为 1，而且 buf_ptr 的 payload 不为 NULL，
@@ -1021,20 +1046,25 @@ extern vsf_err_t vsf_eth_recv_request(vsf_eth_t *eth_ptr, vsf_eth_recv_buf_desc_
  * \~english
  * @brief Receive data using scatter-gather buffers from ETH instance.
  * @param[in] eth_ptr: a pointer to structure @ref vsf_eth_t
- * @param[out] sg_ptr: pointer to the scatter-gather buffer array to store received data
+ * @param[out] sg_buf_ptr: pointer to the scatter-gather buffer array to store received data
  * @param[in] sg_count: number of scatter-gather buffer elements in the array
  * @return vsf_err_t: VSF_ERR_NONE if data was received successfully, or a negative error code
+ * @note This is an asynchronous receive API. Incoming frames are signaled through the ISR
+ *      callback registered in cfg.isr via VSF_ETH_IRQ_MASK_SG_RX_AVAILABLE; this API is
+ *      typically called after that notification to fetch the data.
  * @note The buffers must be pre-allocated with sufficient size to hold received data
  *
  * \~chinese
  * @brief 从 ETH 实例使用分散聚集缓冲区接收数据
  * @param[in] eth_ptr: 指向结构体 @ref vsf_eth_t 的指针
- * @param[out] sg_ptr: 指向用于存储接收数据的分散聚集缓冲区数组的指针
+ * @param[out] sg_buf_ptr: 指向用于存储接收数据的分散聚集缓冲区数组的指针
  * @param[in] sg_count: 分散聚集缓缓冲区数组中的元素数量
  * @return vsf_err_t: 如果数据成功接收返回 VSF_ERR_NONE，失败返回负数
+ * @note 这是一个异步接收 API。到达的帧通过在 cfg.isr 中注册的回调经 VSF_ETH_IRQ_MASK_SG_RX_AVAILABLE
+ *      中断通知；通常在收到该通知后调用本 API 取出数据。
  * @note 必须预先分配具有足够大小的缓冲区以存储接收到的数据
  */
-extern vsf_err_t vsf_eth_recv_sg_request(vsf_eth_t *eth_ptr, vsf_eth_recv_sg_buf_desc_t *sg_ptr, uint32_t sg_count);
+extern vsf_err_t vsf_eth_recv_sg_request(vsf_eth_t *eth_ptr, vsf_eth_recv_sg_buf_desc_t *sg_buf_ptr, uint32_t sg_count);
 
 /**
  * \~english
@@ -1042,7 +1072,7 @@ extern vsf_err_t vsf_eth_recv_sg_request(vsf_eth_t *eth_ptr, vsf_eth_recv_sg_buf
  * @param[in] eth_ptr: a pointer to structure @ref vsf_eth_t
  * @param[in] ctrl_ptr: pointer to the control command, refer to @ref vsf_eth_ctrl_t
  * @param[in] param: control command parameter, the specific type depends on the control command
- *                   For example, VSF_ETH_CTRL_SET_MAC_ADDRESS requires a uint8_t* type parameter
+ *                   For example, VSF_ETH_CTRL_GET_MAC_ADDRESS requires a uint8_t* type parameter
  * @return vsf_err_t: VSF_ERR_NONE if control command was executed successfully, or a negative error code
  *
  * \~chinese

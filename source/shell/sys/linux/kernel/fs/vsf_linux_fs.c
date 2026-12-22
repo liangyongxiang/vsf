@@ -116,6 +116,10 @@
 #   error vsf_linux_fs need VSF_FS_CFG_VFS_FILE_HAS_OP
 #endif
 
+#if VSF_KERNEL_CFG_SUPPORT_EVT_MESSAGE != ENABLED
+#   error VSF_KERNEL_CFG_SUPPORT_EVT_MESSAGE is needed for vsf_eda_post_evt_msg
+#endif
+
 /*============================ MACROFIED FUNCTIONS ===========================*/
 /*============================ TYPES =========================================*/
 
@@ -175,7 +179,11 @@ ssize_t __vsf_linux_stream_read(vsf_linux_fd_t *sfd, void *buf, size_t count);
 ssize_t __vsf_linux_stream_write(vsf_linux_fd_t *sfd, const void *buf, size_t count);
 static int __vsf_linux_stream_close(vsf_linux_fd_t *sfd);
 static int __vsf_linux_stream_eof(vsf_linux_fd_t *sfd);
+void __vsf_linux_rx_stream_drop(vsf_linux_stream_priv_t *priv_rx);
+void __vsf_linux_term_input(vsf_linux_term_priv_t *priv, const uint8_t *buf, uint_fast32_t size);
+void __vsf_linux_term_notify_rx(vsf_linux_term_priv_t *priv);
 
+static void __vsf_linux_pipe_init(vsf_linux_fd_t *sfd);
 int __vsf_linux_pipe_fcntl(vsf_linux_fd_t *sfd, int cmd, uintptr_t arg);
 static int __vsf_linux_pipe_stat(vsf_linux_fd_t *sfd, struct stat *buf);
 static int __vsf_linux_pipe_close(vsf_linux_fd_t *sfd);
@@ -244,6 +252,7 @@ const vsf_linux_fd_op_t __vsf_linux_stream_fdop = {
 const vsf_linux_fd_op_t vsf_linux_pipe_fdop = {
     .priv_size          = sizeof(vsf_linux_pipe_priv_t),
     .feature            = VSF_LINUX_FDOP_FEATURE_FS,
+    .fn_init            = __vsf_linux_pipe_init,
     .fn_fcntl           = __vsf_linux_pipe_fcntl,
     .fn_read            = __vsf_linux_stream_read,
     .fn_write           = __vsf_linux_stream_write,
@@ -323,8 +332,14 @@ ssize_t __vsf_linux_stdio_fallback_read(vsf_linux_fd_t *sfd, void *buf, size_t c
 VSF_CAL_WEAK(__vsf_linux_stdio_fallback_write)
 ssize_t __vsf_linux_stdio_fallback_write(vsf_linux_fd_t *sfd, const void *buf, size_t count)
 {
+#if VSF_USE_TRACE == ENABLED
     extern uint_fast32_t __vsf_trace_output(const char *buff, uint_fast32_t size);
     return (ssize_t)__vsf_trace_output(buf, count);
+#else
+    // trace is disabled: __vsf_trace_output must not be referenced,
+    //  discard the output instead
+    return count;
+#endif
 }
 #endif
 
@@ -466,7 +481,16 @@ static int __vsf_linux_fs_close(vsf_linux_fd_t *sfd)
 static int __vsf_linux_fs_eof(vsf_linux_fd_t *sfd)
 {
     vsf_linux_fs_priv_t *priv = (vsf_linux_fs_priv_t *)sfd->priv;
-    return !(priv->file->size - vk_file_tell(priv->file));
+    uint64_t remaining = priv->file->size - vk_file_tell(priv->file);
+#if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
+    // vk_file_tell() is already past the prefetched-but-unconsumed cache
+    // bytes, so without counting them a small file fully prefetched by the
+    // first read would be reported as EOF while cached data is still left.
+    if (priv->cache_size > priv->cache_offset) {
+        remaining += priv->cache_size - priv->cache_offset;
+    }
+#endif
+    return !remaining;
 }
 
 static int __vsf_linux_fs_setsize(vsf_linux_fd_t *sfd, off64_t size)
@@ -622,7 +646,7 @@ static ssize_t __vsf_linux_eventfd_read(vsf_linux_fd_t *sfd, void *buf, size_t c
 again:
     if (!priv->counter) {
         if (vsf_linux_fd_is_block(sfd)) {
-            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig)) {
+            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig, -1)) {
                 // triggered by signal
                 return -1;
             }
@@ -951,7 +975,7 @@ vk_file_t * __vsf_linux_get_fs_ex(vsf_linux_process_t *process, int fd)
 vk_vfs_file_t * __vsf_linux_get_vfs(int fd)
 {
     vk_file_t *file = __vsf_linux_get_fs_ex(NULL, fd);
-    if (file->fsop != &vk_vfs_op) {
+    if ((NULL == file) || (file->fsop != &vk_vfs_op)) {
         return NULL;
     }
     return (vk_vfs_file_t *)file;
@@ -1199,6 +1223,7 @@ vsf_linux_fd_priv_callback_t * vsf_linux_fd_claim_calback(vsf_linux_fd_priv_t *p
         callback = &priv->events_callback[1];
     }
     if (callback != NULL) {
+        callback->owner = vsf_linux_get_cur_process();
         callback->cb = (void (*)(vsf_linux_fd_priv_t *priv, void *param, short events, vsf_protect_t orig))1;
     }
     return callback;
@@ -1206,10 +1231,15 @@ vsf_linux_fd_priv_callback_t * vsf_linux_fd_claim_calback(vsf_linux_fd_priv_t *p
 
 void vsf_linux_fd_release_calback(vsf_linux_fd_priv_t *priv, vsf_linux_fd_priv_callback_t *callback)
 {
+    callback->owner = NULL;
     callback->cb = NULL;
 }
 
-short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linux_trigger_t *trig, vsf_protect_t orig)
+// timeout is in ticks, -1 waits forever. on return:
+//  non-zero: events triggered;
+//  0: timed out, or interrupted by a signal - check trig->sig to tell them apart
+//  (the handler has already been delivered by vsf_linux_trigger_pend, errno is EINTR)
+short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linux_trigger_t *trig, vsf_protect_t orig, vsf_timeout_tick_t timeout)
 {
     uint16_t events_triggered = priv->events & events;
     if (events_triggered) {
@@ -1231,7 +1261,7 @@ short vsf_linux_fd_pend_events(vsf_linux_fd_priv_t *priv, short events, vsf_linu
         callback->cb = __vsf_linux_fd_on_events;
         vsf_unprotect_sched(orig);
 
-        int ret = vsf_linux_trigger_pend(trig, -1);
+        int ret = vsf_linux_trigger_pend(trig, timeout);
         orig = vsf_protect_sched();
             vsf_linux_fd_release_calback(priv, callback);
         vsf_unprotect_sched(orig);
@@ -1859,7 +1889,7 @@ __open_again_do:
         __vsf_linux_fs_close_do(file);
     } else {
         vsf_linux_fs_priv_t *priv = (vsf_linux_fs_priv_t *)sfd->priv;
-        priv->flags = flags;
+        priv->flags = flags | (file->attr & __VSF_FILE_ATTR_SHARE_PRIV);
         priv->file = file;
 
         if (sfd->op->fn_init != NULL) {
@@ -2027,7 +2057,7 @@ int __fcntl_va(int fd, int cmd, va_list ap)
     case F_SETFL: {
             long tmp_arg = arg;
             arg = arg ^ sfd->priv->flags;
-            sfd->priv->flags = tmp_arg;
+            sfd->priv->flags = (sfd->priv->flags & __VSF_FILE_ATTR_SHARE_PRIV) | tmp_arg;
             result = 0;
         }
         break;
@@ -2205,11 +2235,23 @@ ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count)
 off64_t lseek64(int fd, off64_t offset, int whence)
 {
     vsf_linux_fd_t *sfd = vsf_linux_fd_get(fd);
-    if ((NULL == sfd) || (sfd->op != &__vsf_linux_fs_fdop)) {
+    if ((NULL == sfd) || !(sfd->op->feature & VSF_LINUX_FDOP_FEATURE_FS)) {
+        errno = EBADF;
         return (off64_t)-1;
     }
 
     vsf_linux_fs_priv_t *priv = (vsf_linux_fs_priv_t *)sfd->priv;
+    // accept any fs-backed fd (same convention as __vsf_linux_get_fs_ex):
+    // bound vfs devices (e.g. mal block devices) use their own fdop but
+    // keep a fs_priv-compatible priv with a valid priv->file.
+    // pipe/stream/term fdops also carry the feature bit (fs-compatible
+    // priv layout) yet never set file -- seek on them is ESPIPE, not a
+    // NULL deref in vk_file_seek (busybox tail probes stdin with
+    // lseek(SEEK_END) and falls back to the read-all path on -1)
+    if (NULL == priv->file) {
+        errno = ESPIPE;
+        return (off64_t)-1;
+    }
 #if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
     if (    (whence == SEEK_CUR)
         &&  (priv->cache_size > 0)
@@ -2225,7 +2267,10 @@ off64_t lseek64(int fd, off64_t offset, int whence)
         }
     }
 #endif
-    vk_file_seek(priv->file, offset, whence);
+    if (VSF_ERR_NONE != vk_file_seek(priv->file, offset, whence)) {
+        errno = EINVAL;
+        return (off64_t)-1;
+    }
 #if VSF_LINUX_CFG_FS_CACHE_SIZE > 0
     priv->cache_size = 0;
 #endif
@@ -2821,7 +2866,7 @@ int vsf_linux_fd_bind_target_ex(int fd,
     vfs_file->f.param = target;
     vfs_file->f.callback.fn_read = peda_read;
     vfs_file->f.callback.fn_write = peda_write;
-    vfs_file->attr = feature;
+    vfs_file->attr = feature | VSF_VFS_FILE_ATTR_BOUND_TARGET;
     vfs_file->size = size;
     vfs_file->f.op = (void *)op;
     return 0;
@@ -2950,7 +2995,7 @@ __vsf_component_peda_ifs_entry(__vk_vfs_buffer_read, vk_file_read)
     int realsize;
 
     if (vfs_file->pos >= vfs_file->size) {
-        realsize = -1;
+        realsize = 0;
     } else if (vfs_file->pos + vsf_local.size > vfs_file->size) {
         realsize = vfs_file->size - vfs_file->pos;
     } else {
@@ -2978,11 +3023,27 @@ int vsf_linux_fs_bind_buffer(const char *pathname, void *buffer,
 
 static int __vsf_linux_stream_fcntl(vsf_linux_fd_t *sfd, int cmd, uintptr_t arg)
 {
+    switch (cmd) {
+    case TCSETS:            return 0;
+    }
     return __vsf_linux_default_fcntl(sfd, cmd, arg);
 }
 
 void __vsf_linux_stream_evt(vsf_linux_stream_priv_t *priv, vsf_protect_t orig, short event, bool is_ready)
 {
+#if VSF_LINUX_CFG_SUPPORT_SIG == ENABLED
+    if (is_ready && (event & POLLIN) && (priv->term_priv != NULL)) {
+        vsf_linux_term_priv_t *term_priv = priv->term_priv;
+        uint8_t *buffer;
+        uint_fast32_t size = vsf_stream_get_rbuf(priv->stream_rx, &buffer);
+        __vsf_linux_term_input(term_priv, buffer, size);
+        if (term_priv->sig_pending) {
+            vsf_unprotect_sched(orig);
+            __vsf_linux_term_notify_rx(term_priv);
+            return;
+        }
+    }
+#endif
     if (priv->on_evt != NULL) {
         priv->on_evt(priv, orig, event, is_ready);
     } else if (is_ready) {
@@ -3024,16 +3085,21 @@ ssize_t __vsf_linux_stream_read(vsf_linux_fd_t *sfd, void *buf, size_t count)
     uint_fast32_t size = count, cursize;
     vsf_protect_t orig;
     ssize_t result;
+    bool is_eof = false;
 
     vsf_linux_trigger_t trig;
     vsf_linux_trigger_init(&trig);
     while (size > 0) {
         orig = vsf_protect_sched();
         if (!vsf_linux_fd_get_status(&priv->use_as__vsf_linux_fd_priv_t, POLLIN) && (0 == vsf_stream_get_rbuf(stream, NULL))) {
-            if (vsf_linux_fd_is_block(sfd) && vsf_stream_is_tx_connected(stream)) {
-                if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig)) {
+            if (!vsf_stream_is_tx_connected(stream)) {
+                vsf_unprotect_sched(orig);
+                is_eof = true;
+                break;
+            } else if (vsf_linux_fd_is_block(sfd)) {
+                if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, &trig, orig, -1)) {
                     // triggered by signal
-                    return -1;
+                    goto do_return;
                 }
             } else {
                 vsf_unprotect_sched(orig);
@@ -3045,8 +3111,62 @@ ssize_t __vsf_linux_stream_read(vsf_linux_fd_t *sfd, void *buf, size_t count)
         }
 
         cursize = vsf_stream_read(stream, buf, size);
+        if (0 == cursize) {
+            // POLLIN is set, but no data is actually available
+            orig = vsf_protect_sched();
+            if (!vsf_stream_is_tx_connected(stream)) {
+                vsf_unprotect_sched(orig);
+                is_eof = true;
+                break;
+            }
+            // clear the stale POLLIN status and wait for data again
+            __vsf_linux_stream_evt(priv, orig, POLLIN, false);
+            if (!vsf_linux_fd_is_block(sfd)) {
+                errno = EAGAIN;
+                goto do_return;
+            }
+            continue;
+        }
         if ((buf != NULL) && isatty(sfd->fd) && !(priv->flags & O_NOCTTY)) {
             vsf_linux_term_priv_t *term_priv = (vsf_linux_term_priv_t *)priv;
+
+            // termios c_iflag processing: IGNCR / ICRNL
+            if (cursize > 0 && (term_priv->termios.c_iflag & (IGNCR | ICRNL))) {
+                uint_fast32_t j = 0;
+                for (uint_fast32_t i = 0; i < cursize; i++) {
+                    char ch = ((char *)buf)[i];
+                    // after ICRNL converted CR→LF, skip the paired LF in CRLF
+                    if (term_priv->icrnl_pending) {
+                        term_priv->icrnl_pending = false;
+                        if (ch == '\n') {
+                            continue;
+                        }
+                    }
+                    if (ch == '\r') {
+                        if (term_priv->termios.c_iflag & IGNCR) {
+                            // drop CR
+                        } else {
+                            // ICRNL: convert CR to NL, mark pending for CRLF
+                            ((char *)buf)[j++] = '\n';
+                            term_priv->icrnl_pending = true;
+                        }
+                    } else {
+                        ((char *)buf)[j++] = ch;
+                    }
+                }
+                cursize = j;
+                if (0 == cursize) {
+                    // All bytes dropped (e.g. lone CR); update POLLIN and retry
+                    orig = vsf_protect_sched();
+                    if (!vsf_stream_get_data_size(stream)) {
+                        __vsf_linux_stream_evt(priv, orig, POLLIN, false);
+                    } else {
+                        vsf_linux_fd_set_events(&priv->use_as__vsf_linux_fd_priv_t, POLLIN, orig);
+                    }
+                    continue;
+                }
+            }
+
             if (term_priv->termios.c_lflag & ECHO) {
                 char ch;
                 for (uint_fast32_t i = 0; i < cursize; i++) {
@@ -3111,8 +3231,11 @@ ssize_t __vsf_linux_stream_read(vsf_linux_fd_t *sfd, void *buf, size_t count)
 
 do_return:
     result = count - size;
-    // return 0 means EOF
-    return 0 == result ? -1 : result;
+    if (result > 0) {
+        return result;
+    }
+    // POSIX: read() returns 0 on EOF, returns -1(with errno set) on error
+    return is_eof ? 0 : -1;
 }
 
 ssize_t __vsf_linux_stream_write(vsf_linux_fd_t *sfd, const void *buf, size_t count)
@@ -3120,6 +3243,13 @@ ssize_t __vsf_linux_stream_write(vsf_linux_fd_t *sfd, const void *buf, size_t co
     vsf_linux_stream_priv_t *priv = (vsf_linux_stream_priv_t *)sfd->priv;
     vsf_stream_t *stream = priv->stream_tx;
     VSF_LINUX_ASSERT(stream != NULL);
+    // POSIX: writing to a pipe whose read end is gone fails with EPIPE.
+    // Without this the queue stream keeps enqueueing buffer nodes that no
+    // reader will ever drain, until the heap is exhausted
+    if (!vsf_stream_is_rx_connected(stream)) {
+        errno = EPIPE;
+        return -1;
+    }
     uint_fast32_t size = count, cursize;
     vsf_protect_t orig;
 
@@ -3128,7 +3258,7 @@ ssize_t __vsf_linux_stream_write(vsf_linux_fd_t *sfd, const void *buf, size_t co
     while (size > 0) {
         orig = vsf_protect_sched();
         if (!vsf_linux_fd_get_status(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT)) {
-            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, &trig, orig)) {
+            if (!vsf_linux_fd_pend_events(&priv->use_as__vsf_linux_fd_priv_t, POLLOUT, &trig, orig, -1)) {
                 // triggered by signal
                 return -1;
             }
@@ -3234,6 +3364,8 @@ void __vsf_linux_rx_stream_drop(vsf_linux_stream_priv_t *priv_rx)
         while ((data_size = vsf_stream_get_data_size(stream))) {
             vsf_stream_read(stream, NULL, data_size);
         }
+        // Re-arm RX notification even if another reader already drained the buffer.
+        vsf_stream_read(stream, NULL, 0);
     }
 }
 
@@ -3241,7 +3373,7 @@ static void __vsf_linux_stream_init(vsf_linux_fd_t *sfd)
 {
     vsf_linux_stream_priv_t *priv = (vsf_linux_stream_priv_t *)sfd->priv;
 
-    if (priv->file != NULL) {
+    if ((sfd->op == &__vsf_linux_stream_fdop) && (priv->file != NULL)) {
         vsf_stream_t **streams = (vsf_stream_t **)(((vk_vfs_file_t *)(priv->file))->f.param);
         VSF_LINUX_ASSERT(streams != NULL);
 
@@ -3254,6 +3386,23 @@ static void __vsf_linux_stream_init(vsf_linux_fd_t *sfd)
     }
     if (priv->stream_tx != NULL) {
         __vsf_linux_tx_stream_init(priv);
+    }
+}
+
+static void __vsf_linux_pipe_init(vsf_linux_fd_t *sfd)
+{
+    vsf_linux_pipe_priv_t *priv = (vsf_linux_pipe_priv_t *)sfd->priv;
+    if ((priv->stream_rx != NULL) && !vsf_stream_is_tx_connected(priv->stream_rx)) {
+        __vsf_linux_rx_stream_init(&priv->use_as__vsf_linux_stream_priv_t);
+        if (!vsf_stream_is_tx_connected(priv->stream_rx)) {
+            vsf_stream_connect_tx(priv->stream_rx);
+        }
+    }
+    if ((priv->stream_tx != NULL) && !vsf_stream_is_rx_connected(priv->stream_tx)) {
+        __vsf_linux_tx_stream_init(&priv->use_as__vsf_linux_stream_priv_t);
+        if (!vsf_stream_is_rx_connected(priv->stream_tx)) {
+            vsf_stream_connect_rx(priv->stream_tx);
+        }
     }
 }
 
@@ -3360,6 +3509,8 @@ static int __vsf_linux_pipe_close(vsf_linux_fd_t *sfd)
             priv->pipe_remote->pipe_remote = NULL;
         }
         vsf_unprotect_sched(orig);
+    }
+    if ((priv->file != NULL) || !(priv->flags & __VSF_FILE_ATTR_SHARE_PRIV)) {
         result = __vsf_linux_stream_close(sfd);
     }
     return result;
@@ -3376,7 +3527,10 @@ int __vsf_linux_rx_pipe_init(vsf_linux_pipe_priv_t *priv_rx, vsf_queue_stream_t 
         priv_rx->stream_rx_allocated = true;
     }
 
-    queue_stream->max_buffer_size = -1;
+    // bounded like a real pipe (linux default capacity 64KB): an unbounded
+    // queue never blocks the writer, which starves the reader on the
+    // cooperative scheduler and lets a fast writer exhaust the heap
+    queue_stream->max_buffer_size = 64 * 1024;
     queue_stream->max_entry_num = -1;
     queue_stream->op = &vsf_queue_stream_op;
     priv_rx->stream_rx = &queue_stream->use_as__vsf_stream_t;
@@ -3526,12 +3680,43 @@ int mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev)
 void __vsf_linux_term_rx(vsf_linux_fd_priv_t *priv)
 {
     vsf_linux_term_priv_t *term_priv = (vsf_linux_term_priv_t *)priv;
+#if VSF_LINUX_CFG_SUPPORT_SIG == ENABLED
+    int sig = term_priv->sig_pending;
+    if (sig != 0) {
+        term_priv->sig_pending = 0;
+        __vsf_linux_rx_stream_drop(&term_priv->use_as__vsf_linux_stream_priv_t);
+        vsf_linux_fd_clear_status(priv, POLLIN, vsf_protect_sched());
+        if (term_priv->foreground_pgid > 0) {
+            kill(-term_priv->foreground_pgid, sig);
+        }
+        return;
+    }
+#endif
     vsf_protect_t orig = vsf_protect_sched();
     if (vsf_stream_get_data_size(term_priv->stream_rx)) {
         vsf_linux_fd_set_status(&term_priv->use_as__vsf_linux_fd_priv_t, POLLIN, orig);
     } else {
         vsf_unprotect_sched(orig);
     }
+}
+
+void __vsf_linux_term_input(vsf_linux_term_priv_t *priv, const uint8_t *buf, uint_fast32_t size)
+{
+#if VSF_LINUX_CFG_SUPPORT_SIG == ENABLED
+    if (!(priv->termios.c_lflag & ISIG) || priv->sig_pending || !priv->termios.c_cc[VINTR]) {
+        return;
+    }
+    for (uint_fast32_t i = 0; i < size; i++) {
+        if (buf[i] == priv->termios.c_cc[VINTR]) {
+            priv->sig_pending = SIGINT;
+            break;
+        }
+    }
+#else
+    VSF_UNUSED_PARAM(priv);
+    VSF_UNUSED_PARAM(buf);
+    VSF_UNUSED_PARAM(size);
+#endif
 }
 
 void __vsf_linux_term_notify_rx(vsf_linux_term_priv_t *priv)
@@ -3548,9 +3733,12 @@ static void __vsf_linux_term_init(vsf_linux_fd_t *sfd)
     }
     // default is 115200_8N1
     static const struct termios __default_term = {
+        // ICRNL: convert CR to NL; CRLF pairs handled by icrnl_pending
+        .c_iflag        = ICRNL,
         .c_cflag        = CS8,
         .c_oflag        = OPOST | ONLCR,
-        .c_lflag        = ECHO | ECHOE | ECHOK | ECHONL | ICANON,
+        .c_lflag        = ECHO | ECHOE | ECHOK | ECHONL | ICANON | ISIG,
+        .c_cc[VINTR]    = 003,      // Ctrl-C
         .c_cc[VMIN]     = 1,
         .c_cc[VERASE]   = 010,      // BS
         .c_cc[VWERASE]  = 027,      // ETB
@@ -3558,11 +3746,20 @@ static void __vsf_linux_term_init(vsf_linux_fd_t *sfd)
         .c_ispeed       = B115200,
         .c_ospeed       = B115200,
     };
+    vsf_linux_process_t *process = vsf_linux_get_cur_process();
+    priv->foreground_pgid = process != NULL ? process->id.gid : 0;
     priv->termios = __default_term;
+    if ((STDIN_FILENO == sfd->fd) || (priv->file != NULL)) {
+        priv->term_priv = priv;
+    }
     sfd->fd_flags |= __FD_READALL;
 
     const vsf_linux_fd_op_t *subop = priv->subop;
-    if ((subop != NULL) && (subop->fn_init != NULL) && !priv->subop_inited) {
+    if (    (subop != NULL) && (subop->fn_init != NULL)
+        &&  (   !priv->subop_inited
+            ||  (   (subop == &vsf_linux_pipe_fdop)
+                &&  (   ((priv->stream_rx != NULL) && !vsf_stream_is_tx_connected(priv->stream_rx))
+                    ||  ((priv->stream_tx != NULL) && !vsf_stream_is_rx_connected(priv->stream_tx)))))) {
         subop->fn_init(sfd);
         priv->subop_inited = true;
     }
@@ -3618,6 +3815,11 @@ static ssize_t __vsf_linux_term_read(vsf_linux_fd_t *sfd, void *buf, size_t coun
     vsf_linux_term_priv_t *priv = (vsf_linux_term_priv_t *)sfd->priv;
     const vsf_linux_fd_op_t *subop = priv->subop;
 
+#if VSF_LINUX_CFG_SUPPORT_SIG == ENABLED
+    if (priv->foreground_pgid <= 0) {
+        priv->foreground_pgid = getpgrp();
+    }
+#endif
     if ((subop != NULL) && (subop->fn_read != NULL)) {
         return subop->fn_read(sfd, buf, count);
     }
@@ -3676,40 +3878,36 @@ static int __vsf_linux_key_stat(vsf_linux_fd_t *sfd, struct stat *buf)
 }
 
 // mntent
+//  no mtab is kept in this port: behave like an empty/unavailable mtab
+//  instead of asserting, so callers like busybox df degrade gracefully
 
 FILE * setmntent(const char *filename, const char *type)
 {
-    VSF_LINUX_ASSERT(false);
     return (FILE *)NULL;
 }
 
 struct mntent * getmntent(FILE *stream)
 {
-    VSF_LINUX_ASSERT(false);
     return (struct mntent *)NULL;
 }
 
 int addmntent(FILE *stream, const struct mntent *mnt)
 {
-    VSF_LINUX_ASSERT(false);
     return -1;
 }
 
 int endmntent(FILE *stream)
 {
-    VSF_LINUX_ASSERT(false);
     return -1;
 }
 
 char * hasmntopt(const struct mntent *mnt, const char *opt)
 {
-    VSF_LINUX_ASSERT(false);
     return (char *)NULL;
 }
 
 struct mntent * getmntent_r(FILE *stream, struct mntent *mntbuf, char *buf, int buflen)
 {
-    VSF_LINUX_ASSERT(false);
     return (struct mntent *)NULL;
 }
 
@@ -3722,6 +3920,7 @@ struct mntent * getmntent_r(FILE *stream, struct mntent *mntbuf, char *buf, int 
 #if VSF_LINUX_APPLET_USE_MNTENT == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_mntent_vplt_t vsf_linux_mntent_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_mntent_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libmntent, vsf_linux_mntent_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(setmntent),
     VSF_APPLET_VPLT_ENTRY_FUNC(getmntent),
@@ -3735,6 +3934,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_mntent_vplt_t vsf_linux_mntent_vplt = {
 #if VSF_LINUX_APPLET_USE_POLL == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_poll_vplt_t vsf_linux_poll_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_poll_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libpoll, vsf_linux_poll_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(poll),
     VSF_APPLET_VPLT_ENTRY_FUNC(ppoll),
@@ -3744,6 +3944,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_poll_vplt_t vsf_linux_poll_vplt = {
 #if VSF_LINUX_APPLET_USE_SYS_EPOLL == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_epoll_vplt_t vsf_linux_sys_epoll_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_epoll_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_epoll, vsf_linux_sys_epoll_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(epoll_create),
     VSF_APPLET_VPLT_ENTRY_FUNC(epoll_create1),
@@ -3757,6 +3958,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_epoll_vplt_t vsf_linux_sys_epoll_vplt = {
 #if VSF_LINUX_APPLET_USE_FCNTL == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_fcntl_vplt_t vsf_linux_fcntl_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_fcntl_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libfcntl, vsf_linux_fcntl_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(__fcntl_va),
     VSF_APPLET_VPLT_ENTRY_FUNC(fcntl),
@@ -3771,6 +3973,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_fcntl_vplt_t vsf_linux_fcntl_vplt = {
 #if VSF_LINUX_APPLET_USE_DIRENT == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_dirent_vplt_t vsf_linux_dirent_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_dirent_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libdirent, vsf_linux_dirent_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(opendir),
     VSF_APPLET_VPLT_ENTRY_FUNC(fdopendir),
@@ -3790,6 +3993,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_dirent_vplt_t vsf_linux_dirent_vplt = {
 #if VSF_LINUX_APPLET_USE_SYS_EVENTFD == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_eventfd_vplt_t vsf_linux_sys_eventfd_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_eventfd_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_eventfd, vsf_linux_sys_eventfd_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(eventfd),
     VSF_APPLET_VPLT_ENTRY_FUNC(eventfd_read),
@@ -3800,6 +4004,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_eventfd_vplt_t vsf_linux_sys_eventfd_vplt =
 #if VSF_LINUX_APPLET_USE_SYS_SELECT == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_select_vplt_t vsf_linux_sys_select_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_select_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_select, vsf_linux_sys_select_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(select),
     VSF_APPLET_VPLT_ENTRY_FUNC(pselect),
@@ -3809,6 +4014,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_select_vplt_t vsf_linux_sys_select_vplt = {
 #if VSF_LINUX_APPLET_USE_SYS_STAT == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_stat_vplt_t vsf_linux_sys_stat_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_stat_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_stat, vsf_linux_sys_stat_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(umask),
     VSF_APPLET_VPLT_ENTRY_FUNC(stat),
@@ -3831,6 +4037,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_stat_vplt_t vsf_linux_sys_stat_vplt = {
 #if VSF_LINUX_APPLET_USE_SYS_SENDFILE == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_sendfile_vplt_t vsf_linux_sys_sendfile_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_sendfile_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_sendfile, vsf_linux_sys_sendfile_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(sendfile),
 };
@@ -3839,6 +4046,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_sendfile_vplt_t vsf_linux_sys_sendfile_vplt
 #if VSF_LINUX_APPLET_USE_SYS_STATVFS == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_statvfs_vplt_t vsf_linux_sys_statvfs_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_statvfs_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_statvfs, vsf_linux_sys_statvfs_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(fstatvfs),
     VSF_APPLET_VPLT_ENTRY_FUNC(statvfs),
@@ -3850,6 +4058,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_statvfs_vplt_t vsf_linux_sys_statvfs_vplt =
 #if VSF_LINUX_APPLET_USE_SYS_FILE == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_file_vplt_t vsf_linux_sys_file_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_file_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_file, vsf_linux_sys_file_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(flock),
 };
@@ -3858,6 +4067,7 @@ __VSF_VPLT_DECORATOR__ vsf_linux_sys_file_vplt_t vsf_linux_sys_file_vplt = {
 #if VSF_LINUX_APPLET_USE_SYS_IOCTL == ENABLED && !defined(__VSF_APPLET__)
 __VSF_VPLT_DECORATOR__ vsf_linux_sys_ioctl_vplt_t vsf_linux_sys_ioctl_vplt = {
     VSF_APPLET_VPLT_INFO(vsf_linux_sys_ioctl_vplt_t, 0, 0, true),
+    VSF_APPLET_VPLT_ENTRY_MOD(libsys_ioctl, vsf_linux_sys_ioctl_vplt),
 
     VSF_APPLET_VPLT_ENTRY_FUNC(ioctl),
 };

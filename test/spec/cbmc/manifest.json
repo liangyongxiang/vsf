@@ -357,6 +357,24 @@
       "lower_plooc": true
     },
     {
+      "name": "vsf_hal_mrequest_i2c",
+      "group": "hal",
+      "sources": [
+        "test/spec/cbmc/hal/i2c/vsf_hal_mrequest_i2c_cbmc.c",
+        "source/hal/driver/common/i2c/i2c_common.c",
+        "source/hal/driver/common/i2c/mrequest_i2c.c"
+      ],
+      "flags": [
+        "-DVSF_HAL_USE_MERGER_REQUEST_I2C=1",
+        "-DVSF_MREQUEST_I2C_CFG_PROTECT_LEVEL=none",
+        "-DVSF_MREQUEST_I2C_CFG_ISR_PROTECT_EN=0",
+        "-std=gnu11"
+      ],
+      "unwind": 2,
+      "cfg": "hal",
+      "lower_plooc": true
+    },
+    {
       "name": "vsf_usbh_desc",
       "group": "component",
       "sources": [
